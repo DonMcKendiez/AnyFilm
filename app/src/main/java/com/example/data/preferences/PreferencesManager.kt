@@ -41,7 +41,78 @@ class PreferencesManager(context: Context) {
         const val DOH_ADGUARD = "adguard"
         const val DOH_QUAD9 = "quad9"
         const val DOH_CUSTOM = "custom"
+
+        const val LYRIC_STYLE_SPOTIFY_FOCUS = "SPOTIFY_FOCUS"
+        const val LYRIC_STYLE_KARAOKE_SWEEP = "KARAOKE_SWEEP"
+        const val LYRIC_STYLE_WAVEFORM_PULSE = "WAVEFORM_PULSE"
+        const val LYRIC_STYLE_KINETIC_SLIDE = "KINETIC_SLIDE"
+        const val LYRICS_SPOTIFY_FOCUS = LYRIC_STYLE_SPOTIFY_FOCUS
+        const val LYRICS_KARAOKE_SWEEP = LYRIC_STYLE_KARAOKE_SWEEP
+        const val LYRICS_WAVEFORM_PULSE = LYRIC_STYLE_WAVEFORM_PULSE
+        const val LYRICS_KINETIC_SLIDE = LYRIC_STYLE_KINETIC_SLIDE
+        const val ORIENTATION_SYSTEM = "SYSTEM"
+        const val ORIENTATION_VIDEO = "VIDEO"
     }
+
+    var lyricsAnimationStyle: String
+        get() = prefs.getString("lyrics_animation_style", LYRIC_STYLE_SPOTIFY_FOCUS) ?: LYRIC_STYLE_SPOTIFY_FOCUS
+        set(value) = prefs.edit().putString("lyrics_animation_style", value).apply()
+
+    var autoFetchLyrics: Boolean
+        get() = prefs.getBoolean("auto_fetch_lyrics", true)
+        set(value) = prefs.edit().putBoolean("auto_fetch_lyrics", value).apply()
+
+    var eqEnabled: Boolean
+        get() = prefs.getBoolean("eq_enabled", false)
+        set(value) = prefs.edit().putBoolean("eq_enabled", value).apply()
+
+    var eqPresetName: String
+        get() = prefs.getString("eq_preset_name", "Normal") ?: "Normal"
+        set(value) = prefs.edit().putString("eq_preset_name", value).apply()
+
+    var eqBandLevels: String
+        get() = prefs.getString("eq_band_levels", "0,0,0,0,0,0,0,0,0,0") ?: "0,0,0,0,0,0,0,0,0,0"
+        set(value) = prefs.edit().putString("eq_band_levels", value).apply()
+
+    var bassBoostStrength: Int
+        get() = prefs.getInt("bass_boost_strength", 0)
+        set(value) = prefs.edit().putInt("bass_boost_strength", value.coerceIn(0, 1000)).apply()
+
+    var crossfadeEnabled: Boolean
+        get() = prefs.getBoolean("crossfade_enabled", false)
+        set(value) = prefs.edit().putBoolean("crossfade_enabled", value).apply()
+
+    var crossfadeDurationMs: Int
+        get() = prefs.getInt("crossfade_duration_ms", 3000)
+        set(value) = prefs.edit().putInt("crossfade_duration_ms", value.coerceIn(500, 12000)).apply()
+
+    var autoPipEnabled: Boolean
+        get() = prefs.getBoolean("auto_pip_enabled", true)
+        set(value) = prefs.edit().putBoolean("auto_pip_enabled", value).apply()
+
+    var lockscreenControlsEnabled: Boolean
+        get() = prefs.getBoolean("lockscreen_controls_enabled", true)
+        set(value) = prefs.edit().putBoolean("lockscreen_controls_enabled", value).apply()
+
+    var playbackOrientation: String
+        get() = prefs.getString("playback_orientation", ORIENTATION_SYSTEM) ?: ORIENTATION_SYSTEM
+        set(value) = prefs.edit().putString("playback_orientation", value).apply()
+
+    var downloadOverMobileData: Boolean
+        get() = prefs.getBoolean("download_over_mobile_data", true)
+        set(value) = prefs.edit().putBoolean("download_over_mobile_data", value).apply()
+
+    var whatsappStatusTreeUri: String
+        get() = prefs.getString("whatsapp_status_tree_uri", "") ?: ""
+        set(value) = prefs.edit().putString("whatsapp_status_tree_uri", value).apply()
+
+    var vaultPinHash: String
+        get() = prefs.getString("vault_pin_hash", "") ?: ""
+        set(value) = prefs.edit().putString("vault_pin_hash", value).apply()
+
+    var biometricVaultEnabled: Boolean
+        get() = prefs.getBoolean("biometric_vault_enabled", true)
+        set(value) = prefs.edit().putBoolean("biometric_vault_enabled", value).apply()
 
     var dohProvider: String
         get() = prefs.getString(KEY_DOH_PROVIDER, DOH_CLOUDFLARE) ?: DOH_CLOUDFLARE
@@ -66,6 +137,34 @@ class PreferencesManager(context: Context) {
     var notificationsRecommendationsEnabled: Boolean
         get() = prefs.getBoolean(KEY_NOTIF_RECS_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIF_RECS_ENABLED, value).apply()
+
+    var notifyProgrammesEnabled: Boolean
+        get() = prefs.getBoolean("notify_programmes_enabled", true)
+        set(value) = prefs.edit().putBoolean("notify_programmes_enabled", value).apply()
+
+    var notifyUpcomingEnabled: Boolean
+        get() = prefs.getBoolean("notify_upcoming_enabled", true)
+        set(value) = prefs.edit().putBoolean("notify_upcoming_enabled", value).apply()
+
+    var iptvAutoDetectLocation: Boolean
+        get() = prefs.getBoolean("iptv_auto_detect_location", true)
+        set(value) = prefs.edit().putBoolean("iptv_auto_detect_location", value).apply()
+
+    var iptvCountryIso: String
+        get() = prefs.getString("iptv_country_iso", "") ?: ""
+        set(value) = prefs.edit().putString("iptv_country_iso", value.lowercase().trim()).apply()
+
+    var iptvCountryName: String
+        get() = prefs.getString("iptv_country_name", "") ?: ""
+        set(value) = prefs.edit().putString("iptv_country_name", value.trim()).apply()
+
+    var iptvCustomM3uUrl: String
+        get() = prefs.getString("iptv_custom_m3u_url", "") ?: ""
+        set(value) = prefs.edit().putString("iptv_custom_m3u_url", value.trim()).apply()
+
+    var iptvCustomXmltvUrl: String
+        get() = prefs.getString("iptv_custom_xmltv_url", "") ?: ""
+        set(value) = prefs.edit().putString("iptv_custom_xmltv_url", value.trim()).apply()
 
     var lastNotifiedUpdateVersionCode: Int
         get() = prefs.getInt(KEY_LAST_NOTIFIED_UPDATE_CODE, 0)

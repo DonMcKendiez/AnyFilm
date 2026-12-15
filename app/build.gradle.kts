@@ -20,6 +20,9 @@ android {
     targetSdk = 36
     versionCode = 13
     versionName = "4.8"
+    ndk {
+      abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+    }
   }
 
   val keystorePropertiesFile = rootProject.file("key.properties")
@@ -68,6 +71,11 @@ android {
     compose = true
     buildConfig = true
   }
+  packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
+  }
 }
 
 
@@ -108,6 +116,14 @@ dependencies {
   implementation(libs.converter.moshi)
   implementation(libs.firebase.ai)
   implementation(libs.firebase.appcheck.recaptcha)
+  implementation(libs.firebase.appcheck.debug)
+  implementation(libs.firebase.firestore)
+  implementation(libs.firebase.auth)
+  implementation(libs.androidx.biometric)
+  implementation(libs.androidx.documentfile)
+  implementation(libs.androidx.credentials)
+  implementation(libs.androidx.credentials.play.services)
+  implementation(libs.googleid)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.logging.interceptor)
@@ -123,7 +139,11 @@ dependencies {
   implementation(libs.androidx.media3.ui)
   implementation(libs.androidx.media3.exoplayer.dash)
   implementation(libs.androidx.media3.exoplayer.hls)
+  implementation(libs.androidx.media3.session)
   implementation(libs.androidx.work.runtime.ktx)
   implementation("com.google.android.gms:play-services-cast-framework:21.4.0")
   implementation("androidx.mediarouter:mediarouter:1.7.0")
+  implementation(libs.youtubedl.android.library)
+  implementation(libs.youtubedl.android.ffmpeg)
+  implementation(libs.youtubedl.android.aria2c)
 }

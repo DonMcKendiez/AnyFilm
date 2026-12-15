@@ -1,0 +1,168 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Synchronized AnyFilm user profile and cross-device streaming preferences shared between Android and Web.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this profile document."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name or nickname."
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional user email address."
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional profile avatar URL."
+        },
+        "activeProvider": {
+          "type": "string",
+          "enum": ["moviebox", "anifam", "castle", "mxplayer"],
+          "description": "Selected streaming provider."
+        },
+        "defaultStreamQuality": {
+          "type": "string",
+          "enum": ["Auto", "Highest", "1080p", "720p", "480p", "360p"],
+          "description": "Preferred streaming quality."
+        },
+        "localIso": {
+          "type": "string",
+          "description": "Preferred region ISO code (e.g., in, us)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation (clients submit FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update (clients submit FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "displayName", "activeProvider", "defaultStreamQuality", "localIso", "createdAt", "updatedAt"]
+    },
+    "WatchlistItem": {
+      "title": "WatchlistItem",
+      "description": "Movie or series saved to the user's synced watchlist.",
+      "type": "object",
+      "properties": {
+        "subjectId": {
+          "type": "string",
+          "description": "Provider-scoped or canonical media subject ID."
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["moviebox", "anifam", "castle", "mxplayer", "tmdb"],
+          "description": "Origin provider key."
+        },
+        "name": {
+          "type": "string",
+          "description": "Title of the movie or series."
+        },
+        "poster": {
+          "type": "string",
+          "description": "Poster image URL."
+        },
+        "isTvShow": {
+          "type": "boolean",
+          "description": "Whether the title is a series/TV show."
+        },
+        "rating": {
+          "type": "string",
+          "description": "Optional IMDb/TMDB rating string."
+        },
+        "year": {
+          "type": "string",
+          "description": "Optional release year."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of watchlist addition."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["subjectId", "provider", "name", "poster", "isTvShow", "createdAt", "updatedAt"]
+    },
+    "WatchHistoryItem": {
+      "title": "WatchHistoryItem",
+      "description": "Playback progress and watch history synced between Android and Web.",
+      "type": "object",
+      "properties": {
+        "subjectId": {
+          "type": "string",
+          "description": "Provider-scoped or canonical media subject ID."
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["moviebox", "anifam", "castle", "mxplayer", "tmdb"],
+          "description": "Origin provider key."
+        },
+        "name": {
+          "type": "string",
+          "description": "Title of the movie or series."
+        },
+        "poster": {
+          "type": "string",
+          "description": "Poster image URL."
+        },
+        "isTvShow": {
+          "type": "boolean",
+          "description": "Whether the title is a series/TV show."
+        },
+        "season": {
+          "type": "integer",
+          "description": "Season number (0 for movies)."
+        },
+        "episode": {
+          "type": "integer",
+          "description": "Episode number (0 for movies)."
+        },
+        "seeTime": {
+          "type": "integer",
+          "description": "Playback position in milliseconds."
+        },
+        "totalTime": {
+          "type": "integer",
+          "description": "Total duration in milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of initial watch record."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest playback tick."
+        }
+      },
+      "required": ["subjectId", "provider", "name", "poster", "isTvShow", "season", "episode", "seeTime", "totalTime", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated user profile and cross-platform preferences."
+    },
+    "/users/{userId}/watchlist/{itemId}": {
+      "schema": { "$ref": "#/entities/WatchlistItem" },
+      "description": "Owner-isolated watchlist synced across Android and Web."
+    },
+    "/users/{userId}/history/{historyId}": {
+      "schema": { "$ref": "#/entities/WatchHistoryItem" },
+      "description": "Owner-isolated watch history and resume timestamps synced across Android and Web."
+    }
+  }
+}

@@ -76,10 +76,10 @@ fun ManageCategoriesScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Manage Categories", color = Color.White) },
+                title = { Text("Manage Categories", color = TextPrimary) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = Color.White)
+                        Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = TextPrimary)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -142,7 +142,7 @@ fun ManageCategoriesScreen(
                                     }
                                     Text(
                                         text = genre.name,
-                                        color = Color.White,
+                                        color = TextPrimary,
                                         fontSize = 16.sp,
                                         fontWeight = FontWeight.Medium
                                     )
@@ -167,7 +167,7 @@ fun ManageCategoriesScreen(
                                         Icon(
                                             Icons.Default.Add,
                                             contentDescription = "Add",
-                                            tint = Color.White
+                                            tint = TextPrimary
                                         )
                                     }
                                 }
@@ -193,7 +193,7 @@ fun ManageCategoriesScreen(
                         ) {
                             Text(
                                 text = cat.second,
-                                color = Color.White,
+                                color = TextPrimary,
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Medium
                             )
@@ -219,7 +219,7 @@ fun ManageCategoriesScreen(
                                     Icon(
                                         Icons.Default.Add,
                                         contentDescription = "Add",
-                                        tint = Color.White
+                                        tint = TextPrimary
                                     )
                                 }
                             }
@@ -237,7 +237,7 @@ fun ManageCategoriesScreen(
             title = {
                 Text(
                     text = "18+ Mature Content Warning",
-                    color = Color.White,
+                    color = TextPrimary,
                     fontWeight = FontWeight.Bold
                 )
             },

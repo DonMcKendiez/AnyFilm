@@ -253,11 +253,23 @@ class LocalMovieBoxServer(private val context: Context, private val port: Int = 
 
                 val query = if (questionMarkIndex != -1) pathAndQuery.substring(questionMarkIndex + 1) else ""
 
+                if (method.equals("OPTIONS", ignoreCase = true) && path != "/cast-proxy") {
+                    sendBinaryResponse(socket, 200, ByteArray(0), "text/plain; charset=utf-8")
+                    return@withContext
+                }
+
                 if (path == "/cast-proxy") {
                     handleCastProxy(socket, method, query, headersMap)
 
                     return@withContext
 
+                }
+
+                val staticWebAsset = resolveStaticWebAsset(path)
+                if (staticWebAsset != null) {
+                    val (assetBytes, mimeType) = staticWebAsset
+                    sendBinaryResponse(socket, 200, assetBytes, mimeType)
+                    return@withContext
                 }
 
                 Log.i("LocalMovieBoxServer", "Incoming: $method $pathAndQuery")
@@ -461,7 +473,11 @@ class LocalMovieBoxServer(private val context: Context, private val port: Int = 
                         rawContentType?.contains("mpegurl", ignoreCase = true) == true ||
                         rawContentType?.contains("m3u8", ignoreCase = true) == true
 
+                val isSubtitle = targetUrl.contains(".vtt", ignoreCase = true) ||
+                        targetUrl.contains(".srt", ignoreCase = true)
+
                 val contentType = when {
+                    isSubtitle -> if (targetUrl.contains(".vtt", ignoreCase = true)) "text/vtt; charset=utf-8" else "text/plain; charset=utf-8"
                     isM3u8 -> "application/x-mpegURL"
                     rawContentType?.startsWith("image/", ignoreCase = true) == true ||
                     rawContentType?.startsWith("text/", ignoreCase = true) == true -> "video/MP2T"
@@ -595,6 +611,59 @@ class LocalMovieBoxServer(private val context: Context, private val port: Int = 
         return sb.toString()
     }
 
+     private fun resolveStaticWebAsset(rawPath: String): Pair<ByteArray, String>? {
+         val cleanPath = rawPath.substringBefore("?").trim()
+         val relativeAsset = when {
+             cleanPath == "/" || cleanPath == "/web" || cleanPath == "/web/" || cleanPath == "/web/index.html" -> "web/index.html"
+             cleanPath == "/styles.css" || cleanPath == "/web/styles.css" -> "web/styles.css"
+             cleanPath == "/app.js" || cleanPath == "/web/app.js" -> "web/app.js"
+             cleanPath.startsWith("/web/") -> {
+                 val sub = cleanPath.removePrefix("/web/").replace("..", "")
+                 if (sub.isBlank()) "web/index.html" else "web/$sub"
+             }
+             cleanPath.startsWith("/assets/") -> {
+                 "web/${cleanPath.removePrefix("/").replace("..", "")}"
+             }
+             else -> return null
+         }
+         val bytes = try {
+             context.assets.open(relativeAsset).use { it.readBytes() }
+         } catch (_: Exception) {
+             null
+         } ?: return null
+
+         val mimeType = when {
+             relativeAsset.endsWith(".html", ignoreCase = true) -> "text/html; charset=utf-8"
+             relativeAsset.endsWith(".css", ignoreCase = true) -> "text/css; charset=utf-8"
+             relativeAsset.endsWith(".js", ignoreCase = true) -> "application/javascript; charset=utf-8"
+             relativeAsset.endsWith(".json", ignoreCase = true) -> "application/json; charset=utf-8"
+             relativeAsset.endsWith(".png", ignoreCase = true) -> "image/png"
+             relativeAsset.endsWith(".jpg", ignoreCase = true) || relativeAsset.endsWith(".jpeg", ignoreCase = true) -> "image/jpeg"
+             relativeAsset.endsWith(".webp", ignoreCase = true) -> "image/webp"
+             relativeAsset.endsWith(".svg", ignoreCase = true) -> "image/svg+xml"
+             else -> "application/octet-stream"
+         }
+         return bytes to mimeType
+     }
+
+     private fun sendBinaryResponse(socket: Socket, statusCode: Int, bodyBytes: ByteArray, contentType: String) {
+         val output: OutputStream = socket.getOutputStream()
+         val responseHeaders = "HTTP/1.1 $statusCode OK\r\n" +
+                 "Content-Type: $contentType\r\n" +
+                 "Content-Length: ${bodyBytes.size}\r\n" +
+                 "Connection: close\r\n" +
+                 "Access-Control-Allow-Origin: *\r\n" +
+                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+                 "Access-Control-Allow-Headers: Content-Type, Authorization, X-Client-Token\r\n" +
+                 "Access-Control-Allow-Private-Network: true\r\n" +
+                 "\r\n"
+         output.write(responseHeaders.toByteArray(StandardCharsets.UTF_8))
+         if (bodyBytes.isNotEmpty()) {
+             output.write(bodyBytes)
+         }
+         output.flush()
+     }
+
      private fun sendResponse(socket: Socket, statusCode: Int, body: String, contentType: String = "application/json; charset=utf-8") {
          val output: OutputStream = socket.getOutputStream()
 
@@ -615,6 +684,12 @@ class LocalMovieBoxServer(private val context: Context, private val port: Int = 
                  "Connection: close\r\n" +
 
                  "Access-Control-Allow-Origin: *\r\n" +
+
+                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+
+                 "Access-Control-Allow-Headers: Content-Type, Authorization, X-Client-Token\r\n" +
+
+                 "Access-Control-Allow-Private-Network: true\r\n" +
 
                  "\r\n"
 

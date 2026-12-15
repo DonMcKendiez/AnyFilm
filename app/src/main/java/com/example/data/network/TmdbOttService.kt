@@ -456,4 +456,371 @@ object TmdbOttService {
         val trendingResults = queryTmdb(trendingEndpoint, "language=en-US")
         (combined + trendingResults).distinctBy { it.id }
     }
+
+    data class ActorSummary(
+        val personId: Long,
+        val name: String,
+        val profileUrl: String,
+        val knownForTitle: String = "",
+        val department: String = "Acting"
+    )
+
+    data class ActorProfile(
+        val personId: Long,
+        val name: String,
+        val profileUrl: String,
+        val biography: String,
+        val birthday: String,
+        val placeOfBirth: String,
+        val department: String,
+        val popularity: Double,
+        val galleryUrls: List<String>,
+        val credits: List<MovieSubject>
+    )
+
+    data class ExploreGenre(
+        val id: Int?,
+        val name: String
+    )
+
+    val exploreGenres = listOf(
+        ExploreGenre(null, "All Genres"),
+        ExploreGenre(28, "Action"),
+        ExploreGenre(878, "Sci-Fi"),
+        ExploreGenre(18, "Drama"),
+        ExploreGenre(35, "Comedy"),
+        ExploreGenre(53, "Thriller"),
+        ExploreGenre(16, "Animation"),
+        ExploreGenre(27, "Horror"),
+        ExploreGenre(10749, "Romance"),
+        ExploreGenre(14, "Fantasy")
+    )
+
+    private val actorCache = java.util.concurrent.ConcurrentHashMap<String, ActorProfile>()
+
+    private fun requestTmdbRaw(endpoint: String, params: String): String? {
+        for (key in API_KEYS) {
+            val sep = if (params.isNotBlank()) "&$params" else ""
+            val url = "https://api.themoviedb.org/3/$endpoint?api_key=$key$sep"
+            val res = makeRequest(url)
+            if (res != null) return res
+        }
+        return null
+    }
+
+    suspend fun getPopularActors(): List<ActorSummary> = withContext(Dispatchers.IO) {
+        val json = requestTmdbRaw("person/popular", "language=en-US&page=1") ?: return@withContext emptyList()
+        val list = mutableListOf<ActorSummary>()
+        try {
+            val results = JSONObject(json).optJSONArray("results") ?: return@withContext emptyList()
+            for (i in 0 until results.length()) {
+                val obj = results.getJSONObject(i)
+                val id = obj.optLong("id", 0L)
+                val name = obj.optString("name").trim()
+                val profilePath = obj.optString("profile_path")
+                val dept = obj.optString("known_for_department", "Acting")
+                val knownArr = obj.optJSONArray("known_for")
+                val firstTitle = knownArr?.optJSONObject(0)?.let {
+                    it.optString("title").ifBlank { it.optString("name") }
+                } ?: ""
+                if (id > 0 && name.isNotBlank() && profilePath.isNotBlank() && profilePath != "null") {
+                    list.add(
+                        ActorSummary(
+                            personId = id,
+                            name = name,
+                            profileUrl = "https://image.tmdb.org/t/p/w342$profilePath",
+                            knownForTitle = firstTitle,
+                            department = dept
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {}
+        list
+    }
+
+    suspend fun fetchActorProfile(
+        actorName: String,
+        personIdHint: Long? = null,
+        avatarHint: String = ""
+    ): ActorProfile? = withContext(Dispatchers.IO) {
+        val cleanName = actorName.trim()
+        val cacheKey = if (personIdHint != null && personIdHint > 0) "id_$personIdHint" else "name_${cleanName.lowercase()}"
+        actorCache[cacheKey]?.let { return@withContext it }
+
+        var resolvedId = personIdHint ?: 0L
+        if (resolvedId <= 0L && cleanName.isNotBlank()) {
+            val encoded = java.net.URLEncoder.encode(cleanName, "UTF-8")
+            val searchJson = requestTmdbRaw("search/person", "query=$encoded&language=en-US&page=1")
+            if (searchJson != null) {
+                try {
+                    val arr = JSONObject(searchJson).optJSONArray("results")
+                    if (arr != null && arr.length() > 0) {
+                        var bestObj = arr.getJSONObject(0)
+                        for (i in 0 until arr.length()) {
+                            val cand = arr.getJSONObject(i)
+                            if (cand.optString("name").equals(cleanName, ignoreCase = true)) {
+                                bestObj = cand
+                                break
+                            }
+                        }
+                        resolvedId = bestObj.optLong("id", 0L)
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        if (resolvedId <= 0L) return@withContext null
+
+        val detailJson = requestTmdbRaw(
+            "person/$resolvedId",
+            "language=en-US&append_to_response=combined_credits,images"
+        ) ?: return@withContext null
+
+        try {
+            val root = JSONObject(detailJson)
+            val name = root.optString("name").ifBlank { cleanName }
+            val profilePath = root.optString("profile_path")
+            val profileUrl = if (profilePath.isNotBlank() && profilePath != "null") {
+                "https://image.tmdb.org/t/p/w500$profilePath"
+            } else avatarHint
+            val biography = root.optString("biography").trim()
+            val birthday = root.optString("birthday").takeIf { it.isNotBlank() && it != "null" } ?: ""
+            val placeOfBirth = root.optString("place_of_birth").takeIf { it.isNotBlank() && it != "null" } ?: ""
+            val dept = root.optString("known_for_department").ifBlank { "Acting" }
+            val popularity = root.optDouble("popularity", 0.0)
+
+            val gallery = mutableListOf<String>()
+            val profilesArr = root.optJSONObject("images")?.optJSONArray("profiles")
+            if (profilesArr != null) {
+                for (i in 0 until minOf(10, profilesArr.length())) {
+                    val fp = profilesArr.getJSONObject(i).optString("file_path")
+                    if (fp.isNotBlank() && fp != "null") {
+                        gallery.add("https://image.tmdb.org/t/p/w500$fp")
+                    }
+                }
+            }
+
+            val creditsRaw = root.optJSONObject("combined_credits")?.optJSONArray("cast")
+            val creditsList = mutableListOf<Pair<Double, MovieSubject>>()
+            if (creditsRaw != null) {
+                val seenIds = mutableSetOf<String>()
+                for (i in 0 until creditsRaw.length()) {
+                    val c = creditsRaw.getJSONObject(i)
+                    val cid = c.optLong("id", 0L)
+                    val mediaType = c.optString("media_type", "movie")
+                    val isTv = mediaType.equals("tv", ignoreCase = true)
+                    val title = if (isTv) c.optString("name") else c.optString("title")
+                    val orig = if (isTv) c.optString("original_name") else c.optString("original_title")
+                    val finalTitle = title.ifBlank { orig }
+                    val posterPath = c.optString("poster_path")
+                    val backdropPath = c.optString("backdrop_path")
+                    val overview = c.optString("overview")
+                    val character = c.optString("character")
+                    val voteAvg = c.optDouble("vote_average", 0.0)
+                    val popScore = c.optDouble("popularity", 0.0)
+                    val dateStr = if (isTv) c.optString("first_air_date") else c.optString("release_date")
+                    val year = if (dateStr.length >= 4) dateStr.substring(0, 4) else null
+                    val key = "${if (isTv) "tv" else "mv"}_$cid"
+
+                    if (cid > 0 && finalTitle.isNotBlank() && posterPath.isNotBlank() && posterPath != "null" && seenIds.add(key)) {
+                        val posterUrl = "https://image.tmdb.org/t/p/w500$posterPath"
+                        val backdropUrl = if (backdropPath.isNotBlank() && backdropPath != "null") {
+                            "https://image.tmdb.org/t/p/w1280$backdropPath"
+                        } else null
+                        val rolePrefix = if (character.isNotBlank()) "as $character • " else ""
+                        creditsList.add(
+                            popScore to MovieSubject(
+                                id = "tmdb_$cid",
+                                name = finalTitle,
+                                poster = posterUrl,
+                                description = "$rolePrefix$overview".trim(),
+                                rating = if (voteAvg > 0.0) String.format(java.util.Locale.US, "%.1f", voteAvg) else null,
+                                year = year,
+                                isTvShow = isTv,
+                                backdrop = backdropUrl
+                            )
+                        )
+                    }
+                }
+            }
+
+            val sortedCredits = creditsList
+                .sortedByDescending { it.first }
+                .map { it.second }
+
+            val profile = ActorProfile(
+                personId = resolvedId,
+                name = name,
+                profileUrl = profileUrl,
+                biography = biography,
+                birthday = birthday,
+                placeOfBirth = placeOfBirth,
+                department = dept,
+                popularity = popularity,
+                galleryUrls = gallery.distinct(),
+                credits = sortedCredits
+            )
+            actorCache[cacheKey] = profile
+            actorCache["id_$resolvedId"] = profile
+            profile
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun discoverExploreCatalog(
+        typeFilter: String = "all",
+        genreId: Int? = null,
+        platform: OttPlatform? = null,
+        page: Int = 1
+    ): List<MovieSubject> = withContext(Dispatchers.IO) {
+        val isAnime = typeFilter.equals("anime", ignoreCase = true)
+        val wantSeries = typeFilter.equals("series", ignoreCase = true) || isAnime
+        val wantMovies = typeFilter.equals("movies", ignoreCase = true)
+
+        val results = mutableListOf<MovieSubject>()
+        if (!wantSeries) {
+            val p = StringBuilder("language=en-US&sort_by=popularity.desc&page=$page")
+            if (genreId != null) p.append("&with_genres=$genreId")
+            if (platform?.watchProviderId != null) p.append("&watch_region=IN&with_watch_providers=${platform.watchProviderId}")
+            results.addAll(queryTmdb("discover/movie", p.toString()))
+        }
+        if (!wantMovies) {
+            val p = StringBuilder("language=en-US&sort_by=popularity.desc&page=$page")
+            if (isAnime) {
+                p.append("&with_genres=16&with_original_language=ja")
+            } else if (genreId != null) {
+                val mappedGenre = when (genreId) {
+                    28 -> 10759
+                    878 -> 10765
+                    else -> genreId
+                }
+                p.append("&with_genres=$mappedGenre")
+            }
+            if (platform?.networkId != null) {
+                p.append("&with_networks=${platform.networkId}")
+            } else if (platform?.watchProviderId != null) {
+                p.append("&watch_region=IN&with_watch_providers=${platform.watchProviderId}")
+            }
+            results.addAll(queryTmdb("discover/tv", p.toString()))
+        }
+        results.distinctBy { it.id }.sortedByDescending { it.rating?.toDoubleOrNull() ?: 0.0 }
+    }
+
+    data class SeriesEpisodeAirInfo(
+        val seriesTitle: String,
+        val seasonNumber: Int,
+        val episodeNumber: Int,
+        val episodeName: String,
+        val airDate: String,
+        val posterUrl: String
+    )
+
+    suspend fun discoverUpcoming(isTv: Boolean = false, page: Int = 1): List<MovieSubject> = withContext(Dispatchers.IO) {
+        val dateFormat = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+        val todayCal = java.util.Calendar.getInstance()
+        val today = dateFormat.format(todayCal.time)
+        todayCal.add(java.util.Calendar.DAY_OF_YEAR, 90)
+        val futureDate = dateFormat.format(todayCal.time)
+
+        val primary = if (isTv) {
+            queryTmdb("tv/on_the_air", "language=en-US&page=$page")
+        } else {
+            queryTmdb("movie/upcoming", "language=en-US&page=$page")
+        }
+        if (primary.isNotEmpty()) return@withContext primary.distinctBy { it.id }
+
+        val endpoint = if (isTv) "discover/tv" else "discover/movie"
+        val dateField = if (isTv) "first_air_date" else "primary_release_date"
+        queryTmdb(
+            endpoint,
+            "language=en-US&sort_by=popularity.desc&$dateField.gte=$today&$dateField.lte=$futureDate&page=$page"
+        ).distinctBy { it.id }
+    }
+
+    suspend fun fetchLatestSeriesEpisodeInfo(title: String): SeriesEpisodeAirInfo? = withContext(Dispatchers.IO) {
+        val cleanTitle = title.replace(Regex("\\[.*?\\]|\\(.*?\\)"), "").trim()
+        if (cleanTitle.isBlank()) return@withContext null
+        val encoded = java.net.URLEncoder.encode(cleanTitle, "UTF-8")
+        val searchJson = requestTmdbRaw("search/tv", "query=$encoded&language=en-US&page=1") ?: return@withContext null
+        val tvId = try {
+            val arr = JSONObject(searchJson).optJSONArray("results") ?: return@withContext null
+            val first = arr.optJSONObject(0) ?: return@withContext null
+            first.optLong("id", 0L)
+        } catch (_: Exception) {
+            0L
+        }
+        if (tvId <= 0L) return@withContext null
+
+        val detailJson = requestTmdbRaw("tv/$tvId", "language=en-US") ?: return@withContext null
+        try {
+            val root = JSONObject(detailJson)
+            val epObj = root.optJSONObject("last_episode_to_air") ?: return@withContext null
+            val season = epObj.optInt("season_number", 0)
+            val epNum = epObj.optInt("episode_number", 0)
+            val airDate = epObj.optString("air_date", "")
+            val epName = epObj.optString("name", "")
+            val posterPath = root.optString("poster_path", "")
+            val posterUrl = if (posterPath.isNotBlank() && posterPath != "null") {
+                "https://image.tmdb.org/t/p/w500$posterPath"
+            } else ""
+            if (season <= 0 || epNum <= 0 || airDate.isBlank()) return@withContext null
+            SeriesEpisodeAirInfo(
+                seriesTitle = root.optString("name").ifBlank { cleanTitle },
+                seasonNumber = season,
+                episodeNumber = epNum,
+                episodeName = epName,
+                airDate = airDate,
+                posterUrl = posterUrl
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private val trailerCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    suspend fun fetchTrailerYoutubeKey(title: String, isTv: Boolean): String? = withContext(Dispatchers.IO) {
+        val cleanTitle = title.replace(Regex("\\[.*?\\]|\\(.*?\\)"), "").trim()
+        if (cleanTitle.isBlank()) return@withContext null
+        val cacheKey = "${if (isTv) "tv" else "mv"}_${cleanTitle.lowercase()}"
+        trailerCache[cacheKey]?.let { return@withContext it.ifEmpty { null } }
+
+        val encoded = java.net.URLEncoder.encode(cleanTitle, "UTF-8")
+        val searchEp = if (isTv) "search/tv" else "search/movie"
+        val searchJson = requestTmdbRaw(searchEp, "query=$encoded&language=en-US&page=1") ?: return@withContext null
+        val tmdbId = try {
+            JSONObject(searchJson).optJSONArray("results")?.optJSONObject(0)?.optLong("id", 0L) ?: 0L
+        } catch (_: Exception) { 0L }
+        if (tmdbId <= 0L) {
+            trailerCache[cacheKey] = ""
+            return@withContext null
+        }
+
+        val videosEp = if (isTv) "tv/$tmdbId/videos" else "movie/$tmdbId/videos"
+        val vidJson = requestTmdbRaw(videosEp, "language=en-US") ?: return@withContext null
+        val key = try {
+            val arr = JSONObject(vidJson).optJSONArray("results")
+            var chosen: String? = null
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val v = arr.getJSONObject(i)
+                    if (v.optString("site").equals("YouTube", ignoreCase = true)) {
+                        val k = v.optString("key")
+                        val type = v.optString("type")
+                        if (k.isNotBlank() && type.equals("Trailer", ignoreCase = true)) {
+                            chosen = k
+                            break
+                        } else if (chosen == null && k.isNotBlank()) {
+                            chosen = k
+                        }
+                    }
+                }
+            }
+            chosen ?: ""
+        } catch (_: Exception) { "" }
+        trailerCache[cacheKey] = key
+        key.ifEmpty { null }
+    }
 }

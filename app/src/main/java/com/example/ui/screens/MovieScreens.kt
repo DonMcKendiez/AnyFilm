@@ -59,7 +59,17 @@ import com.example.data.model.MovieSubject
 import com.example.data.model.StreamItem
 import com.example.data.model.SubtitleItem
 import com.example.ui.theme.*
+import com.example.ui.components.DmxEmptyState
+import com.example.ui.components.DmxWaveformLoader
 import com.example.ui.components.SupportUnlockDialog
+import com.example.ui.screens.downloader.DownloaderHubScreen
+import com.example.ui.screens.player.MediaLibraryScreen
+import com.example.ui.screens.player.MiniAudioPlayerBar
+import com.example.ui.screens.player.NowPlayingOverlay
+import com.example.ui.screens.tools.Mp3ConverterScreen
+import com.example.ui.screens.tools.PrivateVaultScreen
+import com.example.ui.screens.tools.WhatsAppStatusSaverScreen
+import com.example.ui.viewmodel.CloudSyncViewModel
 import com.example.ui.viewmodel.MovieViewModel
 import com.example.ui.viewmodel.ActiveDownload
 import kotlinx.coroutines.isActive
@@ -111,7 +121,8 @@ fun downloadVideo(
     posterUrl: String = "",
     showToast: Boolean = true,
     safeShowPrefixOverride: String? = null,
-    subtitles: List<com.example.data.model.SubtitleItem> = emptyList()
+    subtitles: List<com.example.data.model.SubtitleItem> = emptyList(),
+    isTvShow: Boolean = false
 ): Long {
     val postToast: (String) -> Unit = { msg ->
         android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -126,27 +137,26 @@ fun downloadVideo(
         return -1L
     }
     try {
-        val safeTitle = title.replace(Regex("[^a-zA-Z0-9.-]"), "_")
+        val safeTitle = com.example.tools.DownloadStorageHelper.sanitizeFileName(title)
         val manager = context.getSystemService(android.content.Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
 
-        val safeShowName = safeShowPrefixOverride?.ifBlank { null }
-            ?: Regex("(?i)(.*?)(?:[\\s._-]*S\\d+E\\d+.*|$)").find(title)?.groupValues?.get(1)?.trim()?.ifEmpty { null }
-            ?: Regex("(.*?)(_S\\d+E\\d+.*|$)").find(safeTitle)?.groupValues?.get(1)?.replace("_", " ")?.trim()
-            ?: safeTitle
-        val safeShowPrefix = safeShowName.replace(Regex("[^a-zA-Z0-9.-]"), "_")
+        val detectedSeries = com.example.tools.DownloadStorageHelper.detectSeriesFolderName(
+            title = title,
+            isTvShowHint = isTvShow || !safeShowPrefixOverride.isNullOrBlank(),
+            explicitSeriesName = safeShowPrefixOverride
+        )
+        val isSeriesFolder = detectedSeries != null
+        val targetFolder = if (isSeriesFolder) {
+            com.example.tools.DownloadStorageHelper.resolveSeriesDir(context, detectedSeries!!)
+        } else {
+            com.example.tools.DownloadStorageHelper.resolveDownloadsBaseDir(context)
+        }
+        val posterKey = detectedSeries ?: safeTitle
 
-        val moviesDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MOVIES)
-        val anyFilmDir = java.io.File(moviesDir, "AnyFilm")
-        val showDir = java.io.File(anyFilmDir, safeShowPrefix)
-        if (!showDir.exists()) showDir.mkdirs()
-        val epDir = java.io.File(showDir, safeTitle)
-        if (!epDir.exists()) epDir.mkdirs()
-
-        // 1. Download show poster ONLY ONCE into showDir/poster.jpg
+        // 1. Download show/movie poster into targetFolder
         if (posterUrl.isNotEmpty()) {
-            val showPoster = java.io.File(showDir, "poster.jpg")
-            val namedPoster = java.io.File(showDir, "$safeShowPrefix.jpg")
-            if (!showPoster.exists() && PosterDownloadTracker.shouldDownload(safeShowPrefix)) {
+            val showPoster = java.io.File(targetFolder, if (isSeriesFolder) "poster.jpg" else "$safeTitle.jpg")
+            if (!showPoster.exists() && PosterDownloadTracker.shouldDownload(posterKey)) {
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                     try {
                         val referer = when {
@@ -168,22 +178,21 @@ fun downloadVideo(
                         client.newCall(req).execute().use { resp ->
                             if (resp.isSuccessful) {
                                 val bytes = resp.body?.bytes()
-                                if (bytes != null && bytes.isNotEmpty()) {
-                                    if (!showPoster.exists()) showPoster.writeBytes(bytes)
-                                    try { if (!namedPoster.exists()) namedPoster.writeBytes(bytes) } catch (_: Throwable) {}
+                                if (bytes != null && bytes.isNotEmpty() && !showPoster.exists()) {
+                                    showPoster.writeBytes(bytes)
                                 }
                             } else {
-                                PosterDownloadTracker.markFailed(safeShowPrefix)
+                                PosterDownloadTracker.markFailed(posterKey)
                             }
                         }
                     } catch (_: Exception) {
-                        PosterDownloadTracker.markFailed(safeShowPrefix)
+                        PosterDownloadTracker.markFailed(posterKey)
                     }
                 }
             }
         }
 
-        // 2. Download all subtitles into epDir
+        // 2. Download all subtitles into targetFolder
         if (subtitles.isNotEmpty()) {
             kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                 val client = okhttp3.OkHttpClient.Builder()
@@ -221,7 +230,7 @@ fun downloadVideo(
                                 if (!usedFileNames.add(fileName.lowercase())) return@launch
                             }
 
-                            val subFile = java.io.File(epDir, fileName)
+                            val subFile = java.io.File(targetFolder, fileName)
 
                             if (!subFile.exists() || subFile.length() == 0L) {
                                 val referer = if (sub.url.contains("anifam")) "https://anifam.net/" else "https://moviebox.ph/"
@@ -257,7 +266,7 @@ fun downloadVideo(
 
                 if (subArray.length() > 0) {
                     try {
-                        val jsonFile = java.io.File(epDir, "subtitles.json")
+                        val jsonFile = java.io.File(targetFolder, "subtitles.json")
                         jsonFile.writeText(subArray.toString())
                     } catch (_: Exception) {}
                 }
@@ -266,13 +275,18 @@ fun downloadVideo(
 
         val request = android.app.DownloadManager.Request(android.net.Uri.parse(url))
         val fileName = "$safeTitle.mp4"
+        val relativeDest = com.example.tools.DownloadStorageHelper.getRelativeDownloadPath(
+            isSeries = isSeriesFolder,
+            seriesName = detectedSeries.orEmpty(),
+            fileName = fileName
+        )
         request.setTitle(title)
-        request.setDescription("Downloading...")
+        request.setDescription(if (isSeriesFolder) "Downloads/DMXplay/$detectedSeries" else "Downloads/DMXplay")
         request.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-        request.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_MOVIES, "AnyFilm/$safeShowPrefix/$safeTitle/$fileName")
+        request.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, relativeDest)
         val enqueuedId = manager.enqueue(request)
         if (showToast) {
-            postToast("Download started...")
+            postToast("Saving to Downloads/$relativeDest")
         }
         return enqueuedId
     } catch (e: Exception) {
@@ -510,46 +524,41 @@ fun SplashScreen(
                 .alpha(alphaAnim)
                 .scale(scaleAnim)
         ) {
-            // Standalone App Logo sitting cleanly on dark background
-            androidx.compose.foundation.Image(
-                painter = painterResource(id = R.drawable.ic_popup_logo),
-                contentDescription = "AnyFilm Logo",
-                modifier = Modifier.size(110.dp)
+            // Background-free dMCplay wordmark logo (contains d icon cleanly, zero white backing pill)
+            Image(
+                painter = painterResource(id = R.drawable.ic_dmcplay_logo),
+                contentDescription = "DMXplay+ dMCplay Logo",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .widthIn(max = 220.dp)
+                    .height(60.dp)
             )
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Cinematic App Title
             Text(
-                text = buildAnnotatedString {
-                    append("ANY")
-                    withStyle(SpanStyle(color = Color(0xFFFF2A6D))) {
-                        append("FILM")
-                    }
-                },
+                text = "DMXplay+",
                 fontSize = 24.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 3.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
                 color = TextPrimary
             )
 
             Spacer(modifier = Modifier.height(6.dp))
 
             Text(
-                text = "Stream Endless Cinema",
+                text = "Galaxy One UI Cinema • dmxplay.site",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Normal,
-                letterSpacing = 1.5.sp,
+                letterSpacing = 0.8.sp,
                 color = TextSecondary
             )
 
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(28.dp))
 
-            // Smooth sleek loading bar
-            CircularProgressIndicator(
-                modifier = Modifier.size(24.dp),
-                color = CinematicRed,
-                strokeWidth = 2.dp
+            DmxWaveformLoader(
+                caption = "Preparing DMXplay+...",
+                ringSize = 76.dp
             )
         }
     }
@@ -557,7 +566,10 @@ fun SplashScreen(
 
 @OptIn(ExperimentalAnimationApi::class)
 @Composable
-fun MovieBoxApp(viewModel: MovieViewModel) {
+fun MovieBoxApp(
+    viewModel: MovieViewModel,
+    cloudSyncViewModel: CloudSyncViewModel? = null
+) {
     val trending by viewModel.trendingMovies.collectAsState()
     val categoryMovies by viewModel.categoryMovies.collectAsState()
     val isContentReady = remember(trending, categoryMovies, viewModel.isDashboardLoading) {
@@ -584,7 +596,7 @@ fun MovieBoxApp(viewModel: MovieViewModel) {
                     onFinish = { showSplash = false }
                 )
             } else {
-                MainContent(viewModel)
+                MainContent(viewModel, cloudSyncViewModel)
             }
         }
     }
@@ -768,8 +780,8 @@ fun TelegramJoinDialog(
             modifier = Modifier
                 .fillMaxWidth(0.86f)
                 .wrapContentHeight(),
-            shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1D22)),
+            shape = RoundedCornerShape(26.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             elevation = CardDefaults.cardElevation(defaultElevation = 12.dp)
         ) {
             Column(
@@ -779,12 +791,11 @@ fun TelegramJoinDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
-                // App Logo sitting cleanly on dark background
                 Image(
-                    painter = painterResource(id = R.drawable.ic_popup_logo),
-                    contentDescription = "AnyFilm Logo",
+                    painter = painterResource(id = R.drawable.ic_dmx_badge),
+                    contentDescription = "DMXplay+ Logo",
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.size(76.dp)
+                    modifier = Modifier.size(74.dp)
                 )
 
                 Spacer(modifier = Modifier.height(18.dp))
@@ -792,13 +803,13 @@ fun TelegramJoinDialog(
                 // Title
                 Text(
                     text = buildAnnotatedString {
-                        append("Join the Any")
-                        withStyle(SpanStyle(color = Color(0xFFFF2A6D))) {
-                            append("Film")
+                        append("Join the DMX")
+                        withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary)) {
+                            append("play+")
                         }
                         append(" Family")
                     },
-                    color = Color.White,
+                    color = MaterialTheme.colorScheme.onSurface,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center
@@ -833,11 +844,11 @@ fun TelegramJoinDialog(
                         .height(48.dp)
                         .background(
                             brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
-                                colors = listOf(Color(0xFF7C3AED), Color(0xFFE130CF))
+                                colors = listOf(MaterialTheme.colorScheme.primary, OneUiCyanAccent)
                             ),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = CircleShape
                         ),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
                     contentPadding = PaddingValues()
                 ) {
@@ -902,11 +913,11 @@ fun ForceUpdateFullScreen(
             verticalArrangement = Arrangement.Center,
             modifier = Modifier.fillMaxWidth()
         ) {
-            // Standalone App Logo sitting cleanly on dark background
             Image(
-                painter = painterResource(id = R.drawable.ic_popup_logo),
-                contentDescription = "AnyFilm",
-                modifier = Modifier.size(100.dp)
+                painter = painterResource(id = R.drawable.ic_dmx_badge),
+                contentDescription = "DMXplay+",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(96.dp)
             )
 
             Spacer(modifier = Modifier.height(24.dp))
@@ -915,7 +926,7 @@ fun ForceUpdateFullScreen(
                 text = "Update Required to Continue",
                 fontSize = 22.sp,
                 fontWeight = FontWeight.Bold,
-                color = Color.White,
+                color = MaterialTheme.colorScheme.onBackground,
                 textAlign = TextAlign.Center
             )
 
@@ -938,14 +949,14 @@ fun ForceUpdateFullScreen(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
                         text = "What's New in this update:",
-                        color = Color.White,
+                        color = TextPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = updateInfo.changelog.ifEmpty { "Critical improvements, stream playback fixes, and security updates." },
-                        color = Color(0xFFB0B3B8),
+                        color = TextSecondary,
                         fontSize = 13.sp,
                         lineHeight = 18.sp
                     )
@@ -966,7 +977,7 @@ fun ForceUpdateFullScreen(
                             .height(8.dp)
                             .clip(RoundedCornerShape(4.dp)),
                         color = CinematicRed,
-                        trackColor = Color(0xFF333338)
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
@@ -981,7 +992,7 @@ fun ForceUpdateFullScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = CinematicRed)
                 ) {
                     Icon(
@@ -1007,7 +1018,7 @@ fun ForceUpdateFullScreen(
                         try {
                             val intent = android.content.Intent(
                                 android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse("https://anyfilm.pages.dev/")
+                                android.net.Uri.parse("https://dmxplay.site/")
                             ).apply { addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK) }
                             updateSiteContext.startActivity(intent)
                         } catch (_: Exception) {}
@@ -1015,8 +1026,8 @@ fun ForceUpdateFullScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, Color(0xFF3A3B40))
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Language,
@@ -1040,8 +1051,8 @@ fun ForceUpdateFullScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, Color(0xFF3A3B40))
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.DownloadDone,
@@ -1086,7 +1097,7 @@ fun AppUpdateDialog(
                 .fillMaxWidth(0.86f)
                 .wrapContentHeight(),
             shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1F24)),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             elevation = CardDefaults.cardElevation(defaultElevation = 14.dp)
         ) {
             Column(
@@ -1099,13 +1110,13 @@ fun AppUpdateDialog(
                 Box(
                     modifier = Modifier
                         .size(64.dp)
-                        .background(Color(0xFF0EA2DE).copy(alpha = 0.15f), shape = CircleShape),
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f), shape = CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Filled.SystemUpdate,
                         contentDescription = "Update",
-                        tint = Color(0xFF0EA2DE),
+                        tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(34.dp)
                     )
                 }
@@ -1114,7 +1125,7 @@ fun AppUpdateDialog(
 
                 Text(
                     text = "New Version Available",
-                    color = Color.White,
+                    color = TextPrimary,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center
@@ -1132,13 +1143,13 @@ fun AppUpdateDialog(
                 if (updateInfo.changelog.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(12.dp))
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = ObsidianCard),
-                        shape = RoundedCornerShape(10.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
                             text = updateInfo.changelog,
-                            color = Color(0xFFB0B3B8),
+                            color = TextSecondary,
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
                             modifier = Modifier.padding(12.dp)
@@ -1148,7 +1159,7 @@ fun AppUpdateDialog(
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
                         text = "A new update is available with improvements and fixes.",
-                        color = Color(0xFFB0B3B8),
+                        color = TextSecondary,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center,
                         lineHeight = 18.sp
@@ -1169,7 +1180,7 @@ fun AppUpdateDialog(
                                 .height(8.dp)
                                 .clip(RoundedCornerShape(4.dp)),
                             color = CinematicRed,
-                            trackColor = Color(0xFF333338)
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
@@ -1184,8 +1195,8 @@ fun AppUpdateDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0EA2DE))
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Download,
@@ -1210,7 +1221,7 @@ fun AppUpdateDialog(
                             try {
                                 val intent = android.content.Intent(
                                     android.content.Intent.ACTION_VIEW,
-                                    android.net.Uri.parse("https://anyfilm.pages.dev/")
+                                    android.net.Uri.parse("https://dmxplay.site/")
                                 ).apply { addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK) }
                                 updateSiteContext.startActivity(intent)
                             } catch (_: Exception) {}
@@ -1218,19 +1229,19 @@ fun AppUpdateDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(46.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, Color(0xFF3A3B40))
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Language,
                             contentDescription = "Website",
-                            tint = Color(0xFF94A3B8),
+                            tint = TextSecondary,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "Download from Website",
-                            color = Color.White,
+                            color = TextPrimary,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium
                         )
@@ -1240,7 +1251,7 @@ fun AppUpdateDialog(
                     TextButton(onClick = onDismiss) {
                         Text(
                             text = "Later",
-                            color = Color(0xFF8E8E93),
+                            color = TextSecondary,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium
                         )
@@ -1253,11 +1264,13 @@ fun AppUpdateDialog(
 
 @OptIn(ExperimentalAnimationApi::class)
 @Composable
-fun MainContent(viewModel: MovieViewModel) {
-    var activeTab by remember { mutableStateOf("home") } // home, search, watchlist, history, account
+fun MainContent(
+    viewModel: MovieViewModel,
+    cloudSyncViewModel: CloudSyncViewModel? = null
+) {
+    var activeTab by remember { mutableStateOf("home") } // home, search, player, download, settings, livetv, tools
     val updateInfo = viewModel.availableUpdateInfo
     val isForceUpdateActive = updateInfo?.isForceUpdate == true
-    var forceUpdateAllowDownloadsOnly by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences("app_settings_prefs", android.content.Context.MODE_PRIVATE) }
@@ -1267,12 +1280,73 @@ fun MainContent(viewModel: MovieViewModel) {
     var showTelegramDialog by rememberSaveable { mutableStateOf(shouldPromptTelegram) }
     var lastBackPressTime by remember { mutableStateOf(0L) }
 
-    // Back navigation across tabs
-    BackHandler(enabled = activeTab == "manage_categories" || activeTab == "history") {
+    val sharedUrl by com.example.ExternalIntentBus.sharedDownloaderUrl.collectAsState()
+    val externalMediaUri by com.example.ExternalIntentBus.externalMediaUri.collectAsState()
+
+    LaunchedEffect(sharedUrl) {
+        if (!sharedUrl.isNullOrBlank()) {
+            activeTab = "download"
+        }
+    }
+
+    LaunchedEffect(externalMediaUri) {
+        val uriPair = externalMediaUri
+        if (uriPair != null) {
+            val (extUri, rawMime) = uriPair
+            val resolvedMime = (rawMime ?: context.contentResolver.getType(extUri) ?: "").lowercase()
+            val extPath = extUri.toString().lowercase()
+            val isVideo = resolvedMime.startsWith("video/") ||
+                listOf(".mp4", ".mkv", ".webm", ".avi", ".mov", ".3gp", ".m4v", ".ts").any { extPath.contains(it) }
+            val displayName = extUri.lastPathSegment
+                ?.substringAfterLast('/')
+                ?.substringBeforeLast('.')
+                ?.replace('_', ' ')
+                ?.ifBlank { null }
+                ?: if (isVideo) "External Video" else "Audio Track"
+            if (isVideo) {
+                viewModel.playingDownloadedFile = null
+                viewModel.playingDownloadedUri = extUri.toString() to displayName
+            } else {
+                com.example.player.AudioPlayerManager.playSingleUri(context, extUri, displayName)
+                com.example.player.AudioPlayerManager.isFullNowPlayingVisible = true
+            }
+            com.example.ExternalIntentBus.externalMediaUri.value = null
+        }
+    }
+
+    LaunchedEffect(viewModel.pendingNavTabRequest) {
+        val req = viewModel.pendingNavTabRequest
+        if (!req.isNullOrBlank()) {
+            activeTab = req
+            viewModel.pendingNavTabRequest = null
+        }
+    }
+
+    // Back navigation across secondary screens
+    BackHandler(enabled = activeTab == "manage_categories" || activeTab == "history" || activeTab == "dashboard") {
         activeTab = "settings"
     }
 
-    BackHandler(enabled = activeTab != "home" && activeTab != "manage_categories" && activeTab != "history") {
+    BackHandler(enabled = activeTab == "watchlist" || activeTab == "for_you") {
+        activeTab = "home"
+    }
+
+    BackHandler(enabled = activeTab == "status_saver" || activeTab == "mp3_converter" || activeTab == "private_vault" || activeTab == "device_media") {
+        activeTab = "download"
+    }
+
+    BackHandler(
+        enabled = activeTab != "home" &&
+            activeTab != "manage_categories" &&
+            activeTab != "history" &&
+            activeTab != "dashboard" &&
+            activeTab != "watchlist" &&
+            activeTab != "for_you" &&
+            activeTab != "status_saver" &&
+            activeTab != "mp3_converter" &&
+            activeTab != "private_vault" &&
+            activeTab != "device_media"
+    ) {
         activeTab = "home"
     }
 
@@ -1285,106 +1359,26 @@ fun MainContent(viewModel: MovieViewModel) {
     BackHandler(
         enabled = activeTab == "home" &&
             viewModel.selectedSubject == null &&
+            viewModel.selectedActorName == null &&
             viewModel.playInfo == null &&
             viewModel.playingDownloadedFile == null &&
-            !viewModel.isPlaybackLoading
+            viewModel.playingDownloadedUri == null &&
+            !viewModel.isPlaybackLoading &&
+            !com.example.player.AudioPlayerManager.isFullNowPlayingVisible
     ) {
         val currentTime = System.currentTimeMillis()
         if (currentTime - lastBackPressTime < 2000L) {
             (context as? android.app.Activity)?.finish()
         } else {
             lastBackPressTime = currentTime
-            android.widget.Toast.makeText(context, "Press back again to exit", android.widget.Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Press back again to exit", Toast.LENGTH_SHORT).show()
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(modifier = Modifier.fillMaxSize().background(ObsidianDark)) {
         Scaffold(
-            bottomBar = {
-                if (viewModel.playInfo == null && viewModel.playingDownloadedFile == null && !viewModel.isLiveTvPlaying) {
-                    NavigationBar(
-                        containerColor = ObsidianDark,
-                        tonalElevation = 8.dp
-                    ) {
-                        if (!isForceUpdateActive) {
-                            NavigationBarItem(
-                                selected = activeTab == "home",
-                                onClick = { activeTab = "home" },
-                                icon = { Icon(if (activeTab == "home") Icons.Filled.Home else Icons.Outlined.Home, contentDescription = "Home") },
-                                label = { Text("Home", fontSize = 11.sp) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = CinematicRed,
-                                    selectedTextColor = CinematicRed,
-                                    indicatorColor = ObsidianCard,
-                                    unselectedIconColor = TextSecondary,
-                                    unselectedTextColor = TextSecondary
-                                ),
-                                modifier = Modifier.testTag("nav_home")
-                            )
-                            NavigationBarItem(
-                                selected = activeTab == "search",
-                                onClick = { activeTab = "search" },
-                                icon = { Icon(if (activeTab == "search") Icons.Filled.Search else Icons.Outlined.Search, contentDescription = "Search") },
-                                label = { Text("Search", fontSize = 11.sp) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = CinematicRed,
-                                    selectedTextColor = CinematicRed,
-                                    indicatorColor = ObsidianCard,
-                                    unselectedIconColor = TextSecondary,
-                                    unselectedTextColor = TextSecondary
-                                ),
-                                modifier = Modifier.testTag("nav_search")
-                            )
-                            NavigationBarItem(
-                                selected = activeTab == "livetv",
-                                onClick = { activeTab = "livetv" },
-                                icon = { Icon(if (activeTab == "livetv") Icons.Filled.LiveTv else Icons.Outlined.LiveTv, contentDescription = "Live TV") },
-                                label = { Text("Live TV", fontSize = 11.sp) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = CinematicRed,
-                                    selectedTextColor = CinematicRed,
-                                    indicatorColor = ObsidianCard,
-                                    unselectedIconColor = TextSecondary,
-                                    unselectedTextColor = TextSecondary
-                                ),
-                                modifier = Modifier.testTag("nav_livetv")
-                            )
-                        }
-
-                        NavigationBarItem(
-                            selected = activeTab == "download",
-                            onClick = { activeTab = "download" },
-                            icon = { Icon(if (activeTab == "download") Icons.Filled.Download else Icons.Outlined.Download, contentDescription = "Download") },
-                            label = { Text("Download", fontSize = 11.sp) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = CinematicRed,
-                                selectedTextColor = CinematicRed,
-                                indicatorColor = ObsidianCard,
-                                unselectedIconColor = TextSecondary,
-                                unselectedTextColor = TextSecondary
-                            ),
-                            modifier = Modifier.testTag("nav_download")
-                        )
-
-                        if (!isForceUpdateActive) {
-                            NavigationBarItem(
-                                selected = activeTab == "settings",
-                                onClick = { activeTab = "settings" },
-                                icon = { Icon(if (activeTab == "settings") Icons.Filled.Settings else Icons.Outlined.Settings, contentDescription = "Settings") },
-                                label = { Text("Settings", fontSize = 11.sp) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = CinematicRed,
-                                    selectedTextColor = CinematicRed,
-                                    indicatorColor = ObsidianCard,
-                                    unselectedIconColor = TextSecondary,
-                                    unselectedTextColor = TextSecondary
-                                ),
-                                modifier = Modifier.testTag("nav_settings")
-                            )
-                        }
-                    }
-                }
-            }
+            containerColor = ObsidianDark,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0)
         ) { innerPadding ->
             Box(
                 modifier = Modifier
@@ -1392,19 +1386,68 @@ fun MainContent(viewModel: MovieViewModel) {
                     .padding(if (viewModel.isLiveTvPlaying) PaddingValues(0.dp) else innerPadding)
             ) {
                 when (activeTab) {
-                    "home" -> HomeScreen(viewModel)
-                    "search" -> SearchScreen(viewModel)
-                    "livetv" -> LiveTvScreen(viewModel)
-                    "watchlist" -> WatchlistScreen(
-                        viewModel,
-                        onBack = { activeTab = "settings" }
+                    "home" -> HomeScreen(
+                        viewModel = viewModel,
+                        onNavigateToLiveTv = { activeTab = "livetv" },
+                        onNavigateToExplore = { activeTab = "search" },
+                        onNavigateToFavourites = { activeTab = "watchlist" },
+                        onNavigateToForYou = { activeTab = "for_you" }
                     )
-                    "download" -> DownloadScreen(viewModel)
+                    "for_you" -> ForYouReelsScreen(
+                        viewModel = viewModel,
+                        onBack = { activeTab = "home" }
+                    )
+                    "search" -> ExploreScreen(
+                        viewModel = viewModel,
+                        onNavigateToLiveTv = { activeTab = "livetv" }
+                    )
+                    "player" -> MediaLibraryScreen(viewModel = viewModel)
+                    "livetv" -> LiveTvScreen(viewModel)
+                    "watchlist" -> FavouritesScreen(
+                        viewModel = viewModel,
+                        onBack = { activeTab = "home" }
+                    )
+                    "download" -> DownloaderHubScreen(
+                        viewModel = viewModel,
+                        prefilledUrl = sharedUrl,
+                        onClearPrefilledUrl = { com.example.ExternalIntentBus.sharedDownloaderUrl.value = null },
+                        onOpenStatusSaver = { activeTab = "status_saver" },
+                        onOpenMp3Converter = { activeTab = "mp3_converter" },
+                        onOpenVault = { activeTab = "private_vault" },
+                        onOpenDeviceMedia = { activeTab = "device_media" }
+                    )
+                    "device_media" -> com.example.ui.screens.downloader.DeviceMediaScreen(
+                        viewModel = viewModel,
+                        onBack = { activeTab = "download" }
+                    )
+                    "status_saver" -> WhatsAppStatusSaverScreen(onBack = { activeTab = "download" })
+                    "mp3_converter" -> Mp3ConverterScreen(onBack = { activeTab = "download" })
+                    "private_vault" -> PrivateVaultScreen(onBack = { activeTab = "download" })
                     "settings" -> SettingsScreen(
-                        viewModel, 
+                        viewModel = viewModel,
+                        cloudSyncViewModel = cloudSyncViewModel,
                         onNavigateToHistory = { activeTab = "history" },
                         onNavigateToWatchlist = { activeTab = "watchlist" },
-                        onNavigateToManageCategories = { activeTab = "manage_categories" }
+                        onNavigateToManageCategories = { activeTab = "manage_categories" },
+                        onNavigateToPlayer = { activeTab = "player" },
+                        onNavigateToDownloads = { activeTab = "download" },
+                        onNavigateToStatusSaver = { activeTab = "status_saver" },
+                        onNavigateToMp3Converter = { activeTab = "mp3_converter" },
+                        onNavigateToVault = { activeTab = "private_vault" },
+                        onNavigateToDashboard = { activeTab = "dashboard" }
+                    )
+                    "dashboard" -> UserDashboardScreen(
+                        viewModel = viewModel,
+                        cloudSyncViewModel = cloudSyncViewModel,
+                        onBack = { activeTab = "settings" },
+                        onOpenWatchlist = { activeTab = "watchlist" },
+                        onOpenHistory = { activeTab = "history" },
+                        onOpenDownloads = { activeTab = "download" },
+                        onOpenForYou = { activeTab = "for_you" },
+                        onOpenLiveTvChannel = { channelId ->
+                            viewModel.pendingLiveChannelId = channelId
+                            activeTab = "livetv"
+                        }
                     )
                     "manage_categories" -> ManageCategoriesScreen(
                         viewModel,
@@ -1418,7 +1461,55 @@ fun MainContent(viewModel: MovieViewModel) {
             }
         }
 
+        // PrimeVision Floating 5-Icon Glass Pill Navigation Bar + Mini Audio Bar
+        val showFloatingNav = viewModel.playInfo == null &&
+            viewModel.playingDownloadedFile == null &&
+            viewModel.playingDownloadedUri == null &&
+            !viewModel.isLiveTvPlaying &&
+            activeTab != "for_you" &&
+            viewModel.selectedSubject == null &&
+            viewModel.selectedActorName == null &&
+            !com.example.player.AudioPlayerManager.isFullNowPlayingVisible
 
+        if (showFloatingNav) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (com.example.player.AudioPlayerManager.currentTrack != null &&
+                    !com.example.player.AudioPlayerManager.isFullNowPlayingVisible
+                ) {
+                    Box(modifier = Modifier.padding(bottom = 8.dp)) {
+                        MiniAudioPlayerBar(
+                            onOpenFullPlayer = {
+                                com.example.player.AudioPlayerManager.isFullNowPlayingVisible = true
+                            }
+                        )
+                    }
+                }
+
+                PrimeFloatingPillNavBar(
+                    activeTab = activeTab,
+                    isForceUpdateActive = isForceUpdateActive,
+                    onSelectTab = { activeTab = it }
+                )
+            }
+        }
+
+        // Full-Screen Lark/Spotify Audio Now Playing + Lyrics overlay
+        if (com.example.player.AudioPlayerManager.isFullNowPlayingVisible &&
+            com.example.player.AudioPlayerManager.currentTrack != null
+        ) {
+            NowPlayingOverlay(
+                onDismiss = {
+                    com.example.player.AudioPlayerManager.isFullNowPlayingVisible = false
+                }
+            )
+        }
 
         // Detail screen slide-up overlay
         AnimatedVisibility(
@@ -1429,9 +1520,33 @@ fun MainContent(viewModel: MovieViewModel) {
             DetailScreen(viewModel)
         }
 
+        // About Actor & Movies by Actor overlays
+        AnimatedVisibility(
+            visible = viewModel.selectedActorName != null && !viewModel.showActorFilmographyFull,
+            enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(280)),
+            exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(280))
+        ) {
+            AboutActorScreen(
+                viewModel = viewModel,
+                onBack = { viewModel.closeActorProfile() },
+                onOpenFullFilmography = { viewModel.showActorFilmographyFull = true }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = viewModel.selectedActorName != null && viewModel.showActorFilmographyFull,
+            enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(280)),
+            exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(280))
+        ) {
+            MoviesByActorScreen(
+                viewModel = viewModel,
+                onBack = { viewModel.showActorFilmographyFull = false }
+            )
+        }
+
         // Simulated Video Player overlay
         AnimatedVisibility(
-            visible = viewModel.playInfo != null,
+            visible = viewModel.playInfo != null && !viewModel.isInlineDetailPlayback,
             enter = fadeIn(animationSpec = tween(250)),
             exit = fadeOut(animationSpec = tween(250))
         ) {
@@ -1440,16 +1555,25 @@ fun MainContent(viewModel: MovieViewModel) {
 
         // Offline Download Video Player overlay
         AnimatedVisibility(
-            visible = viewModel.playingDownloadedFile != null,
+            visible = viewModel.playingDownloadedFile != null || viewModel.playingDownloadedUri != null,
             enter = fadeIn(animationSpec = tween(250)),
             exit = fadeOut(animationSpec = tween(250))
         ) {
             val file = viewModel.playingDownloadedFile
+            val uriPair = viewModel.playingDownloadedUri
             if (file != null) {
                 OfflinePlayerScreen(
                     fileToPlay = file,
                     viewModel = viewModel,
                     onDismiss = { viewModel.playingDownloadedFile = null }
+                )
+            } else if (uriPair != null) {
+                OfflinePlayerScreen(
+                    fileToPlay = java.io.File(uriPair.second),
+                    uriOverride = uriPair.first,
+                    titleOverride = uriPair.second,
+                    viewModel = viewModel,
+                    onDismiss = { viewModel.playingDownloadedUri = null }
                 )
             }
         }
@@ -1473,35 +1597,16 @@ fun MainContent(viewModel: MovieViewModel) {
             )
         }
 
-        // Playback loading overlay
+        // Playback loading overlay with custom DMX waveform loader
         if (viewModel.isPlaybackLoading) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.5f))
-                    .clickable(enabled = false) {}, // block all clicks while loading
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .clickable(enabled = false) {},
                 contentAlignment = Alignment.Center
             ) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = ObsidianCard),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.padding(24.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        CircularProgressIndicator(color = CinematicRed)
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Text(
-                            text = "Fetching stream links...",
-                            color = Color.White,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                }
+                DmxWaveformLoader(caption = "Fetching stream links...")
             }
         }
 
@@ -1556,6 +1661,117 @@ fun MainContent(viewModel: MovieViewModel) {
     }
 }
 
+@Composable
+private fun PrimeFloatingPillNavBar(
+    activeTab: String,
+    isForceUpdateActive: Boolean,
+    onSelectTab: (String) -> Unit
+) {
+    Surface(
+        shape = CircleShape,
+        color = PrimeGlassPillDark,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
+        shadowElevation = 14.dp,
+        modifier = Modifier.widthIn(max = 460.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (!isForceUpdateActive) {
+                PrimeNavPillItem(
+                    selected = activeTab == "home" || activeTab == "watchlist" || activeTab == "search",
+                    filledIcon = Icons.Filled.Home,
+                    outlinedIcon = Icons.Outlined.Home,
+                    label = "Home",
+                    tag = "nav_home",
+                    onClick = { onSelectTab("home") }
+                )
+                PrimeNavPillItem(
+                    selected = activeTab == "livetv",
+                    filledIcon = Icons.Filled.LiveTv,
+                    outlinedIcon = Icons.Outlined.LiveTv,
+                    label = "Live TV",
+                    tag = "nav_livetv",
+                    onClick = { onSelectTab("livetv") }
+                )
+                PrimeNavPillItem(
+                    selected = activeTab == "player",
+                    filledIcon = Icons.Filled.LibraryMusic,
+                    outlinedIcon = Icons.Outlined.LibraryMusic,
+                    label = "Player",
+                    tag = "nav_player",
+                    onClick = { onSelectTab("player") }
+                )
+            }
+
+            PrimeNavPillItem(
+                selected = activeTab == "download" || activeTab == "status_saver" || activeTab == "mp3_converter" || activeTab == "private_vault",
+                filledIcon = Icons.Filled.Download,
+                outlinedIcon = Icons.Outlined.Download,
+                label = "Downloads",
+                tag = "nav_download",
+                onClick = { onSelectTab("download") }
+            )
+
+            if (!isForceUpdateActive) {
+                PrimeNavPillItem(
+                    selected = activeTab == "settings" || activeTab == "dashboard" || activeTab == "history" || activeTab == "manage_categories",
+                    filledIcon = Icons.Filled.Person,
+                    outlinedIcon = Icons.Outlined.Person,
+                    label = "Profile",
+                    tag = "nav_settings",
+                    onClick = { onSelectTab("settings") }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PrimeNavPillItem(
+    selected: Boolean,
+    filledIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    outlinedIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tag: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+        modifier = Modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .testTag(tag)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = if (selected) 14.dp else 12.dp, vertical = 10.dp)
+        ) {
+            Icon(
+                imageVector = if (selected) filledIcon else outlinedIcon,
+                contentDescription = label,
+                tint = if (selected) Color.White else TextSecondary,
+                modifier = Modifier.size(21.dp)
+            )
+            if (selected) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = label,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}
+
 fun Modifier.shimmerEffect(): Modifier = composed {
     var size by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     val transition = rememberInfiniteTransition(label = "shimmer")
@@ -1569,12 +1785,15 @@ fun Modifier.shimmerEffect(): Modifier = composed {
         label = "shimmer_offset"
     )
 
+    val baseColor = MaterialTheme.colorScheme.surfaceVariant
+    val highlightColor = MaterialTheme.colorScheme.surface
+
     background(
         brush = Brush.linearGradient(
             colors = listOf(
-                Color(0xFF1E1E22),
-                Color(0xFF2E2E32),
-                Color(0xFF1E1E22),
+                baseColor,
+                highlightColor,
+                baseColor,
             ),
             start = Offset(startOffsetX, 0f),
             end = Offset(startOffsetX + size.width.toFloat(), size.height.toFloat())
@@ -1800,7 +2019,10 @@ fun MovieGridItem(
 }
 
 @Composable
-fun SearchScreen(viewModel: MovieViewModel) {
+fun SearchScreen(
+    viewModel: MovieViewModel,
+    onNavigateToLiveTv: () -> Unit = {}
+) {
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val results by viewModel.searchResults.collectAsState()
     var searchInput by remember { mutableStateOf(viewModel.searchQuery) }
@@ -1836,62 +2058,82 @@ fun SearchScreen(viewModel: MovieViewModel) {
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianDark)
+            .statusBarsPadding()
             .padding(16.dp)
     ) {
-        OutlinedTextField(
-            value = searchInput,
-            onValueChange = {
-                searchInput = it
-                isSearchSubmitted = false
-                viewModel.searchMovies(it)
-            },
-            placeholder = { Text("Search", color = TextSecondary) },
-            leadingIcon = {
-                IconButton(onClick = {
-                    if (searchInput.isNotBlank()) {
-                        isSearchSubmitted = true
-                        viewModel.searchMovies(searchInput, immediate = true)
-                        focusManager.clearFocus()
-                    }
-                }) {
-                    Icon(Icons.Filled.Search, contentDescription = "Search", tint = if (searchInput.isNotBlank()) CinematicRed else TextSecondary)
-                }
-            },
-            trailingIcon = {
-                if (searchInput.isNotEmpty()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = searchInput,
+                onValueChange = {
+                    searchInput = it
+                    isSearchSubmitted = false
+                    viewModel.searchMovies(it)
+                },
+                placeholder = { Text("Search movies, shows & anime", color = TextSecondary) },
+                leadingIcon = {
                     IconButton(onClick = {
-                        searchInput = ""
-                        isSearchSubmitted = false
-                        viewModel.searchMovies("")
+                        if (searchInput.isNotBlank()) {
+                            isSearchSubmitted = true
+                            viewModel.searchMovies(searchInput, immediate = true)
+                            focusManager.clearFocus()
+                        }
                     }) {
-                        Icon(Icons.Filled.Close, contentDescription = "Clear", tint = TextSecondary)
+                        Icon(Icons.Filled.Search, contentDescription = "Search", tint = if (searchInput.isNotBlank()) CinematicRed else TextSecondary)
                     }
-                }
-            },
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(
-                onSearch = {
-                    if (searchInput.isNotBlank()) {
-                        isSearchSubmitted = true
-                        viewModel.searchMovies(searchInput, immediate = true)
-                        focusManager.clearFocus()
+                },
+                trailingIcon = {
+                    if (searchInput.isNotEmpty()) {
+                        IconButton(onClick = {
+                            searchInput = ""
+                            isSearchSubmitted = false
+                            viewModel.searchMovies("")
+                        }) {
+                            Icon(Icons.Filled.Close, contentDescription = "Clear", tint = TextSecondary)
+                        }
                     }
-                }
-            ),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = TextPrimary,
-                unfocusedTextColor = TextPrimary,
-                focusedContainerColor = ObsidianCard,
-                unfocusedContainerColor = ObsidianCard,
-                focusedBorderColor = CinematicRed,
-                unfocusedBorderColor = Color.Transparent
-            ),
-            shape = RoundedCornerShape(12.dp),
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("search_text_input")
-        )
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        if (searchInput.isNotBlank()) {
+                            isSearchSubmitted = true
+                            viewModel.searchMovies(searchInput, immediate = true)
+                            focusManager.clearFocus()
+                        }
+                    }
+                ),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    focusedContainerColor = ObsidianCard,
+                    unfocusedContainerColor = ObsidianCard,
+                    focusedBorderColor = CinematicRed,
+                    unfocusedBorderColor = Color.Transparent
+                ),
+                shape = CircleShape,
+                singleLine = true,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("search_text_input")
+            )
+
+            FilledTonalIconButton(
+                onClick = onNavigateToLiveTv,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("search_live_tv_pill"),
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                    contentColor = MaterialTheme.colorScheme.primary
+                )
+            ) {
+                Icon(Icons.Filled.LiveTv, contentDescription = "Live TV")
+            }
+        }
 
         Spacer(modifier = Modifier.height(12.dp))
 
@@ -1899,7 +2141,7 @@ fun SearchScreen(viewModel: MovieViewModel) {
 
         if (viewModel.isSearching) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = CinematicRed)
+                DmxWaveformLoader(caption = "Searching catalog...")
             }
         } else if (!isSearchSubmitted || searchInput.isEmpty()) {
             LazyColumn(
@@ -2024,7 +2266,7 @@ fun SearchScreen(viewModel: MovieViewModel) {
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Box(
                                         modifier = Modifier
-                                            .background(Color.White.copy(alpha = 0.15f), RoundedCornerShape(3.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(4.dp))
                                             .padding(horizontal = 4.dp, vertical = 1.dp)
                                     ) {
                                         Text("TV", fontSize = 10.sp, color = TextSecondary, fontWeight = FontWeight.Bold)
@@ -2463,7 +2705,7 @@ fun LabScreen(viewModel: MovieViewModel) {
                         colors = ButtonDefaults.buttonColors(containerColor = Color.Gray.copy(alpha = 0.2f)),
                         modifier = Modifier.weight(0.8f)
                     ) {
-                        Text("Default Local", color = Color.White, fontSize = 12.sp)
+                        Text("Default Local", color = TextPrimary, fontSize = 12.sp)
                     }
                 }
 
@@ -2823,6 +3065,33 @@ fun PlayerScreen(viewModel: MovieViewModel) {
     }
 
     var activeSheet by remember { mutableStateOf<String?>(null) }
+    var activeRightDrawer by remember { mutableStateOf(com.example.ui.screens.player.VishaRightDrawer.NONE) }
+    var showVishaEqualizer by remember { mutableStateOf(false) }
+    var showVishaInfoDialog by remember { mutableStateOf(false) }
+    var showVishaGestureDialog by remember { mutableStateOf(false) }
+    var isMuted by remember { mutableStateOf(false) }
+    var isAudioOnly by remember { mutableStateOf(false) }
+    var sleepTimerMinutes by remember { mutableStateOf(0) }
+    var sleepRemainingMs by remember { mutableStateOf(0L) }
+    var loopMode by remember { mutableStateOf(com.example.ui.screens.player.VishaLoopMode.REPEAT_ALL) }
+    val streamSessionId = remember(subject.id, viewModel.currentEpisode?.episodeId) {
+        "stream_${subject.id}_${viewModel.currentEpisode?.episodeId ?: "movie"}_${System.currentTimeMillis()}"
+    }
+    var cachedStreamSubTracks by remember(streamSessionId) {
+        mutableStateOf<List<com.example.tools.CachedSubtitleTrack>>(emptyList())
+    }
+    var selectedCachedSubPath by remember(streamSessionId) { mutableStateOf<String?>(null) }
+    var isDownloadingSub by remember { mutableStateOf(false) }
+    var subStatusMsg by remember { mutableStateOf<String?>(null) }
+    var subReloadToken by remember { mutableStateOf(0) }
+    val streamCoroutineScope = rememberCoroutineScope()
+    val isFavoriteSubject by viewModel.isFavoriteFlow(subject.id).collectAsState(false)
+    val detailRecs = viewModel.detailRecommendations
+    val trendingFallback by viewModel.trendingMovies.collectAsState()
+    val forYouPlayerMovies = remember(detailRecs, trendingFallback, subject.id) {
+        (listOf(subject) + detailRecs + trendingFallback).distinctBy { it.id }.take(12)
+    }
+
     var isDownloadSelectionMode by remember { mutableStateOf(false) }
     var selectedDownloadQuality by remember { mutableStateOf(viewModel.defaultDownloadQuality.ifEmpty { "1080p" }) }
     val selectedDownloadEpisodes = remember { androidx.compose.runtime.mutableStateListOf<com.example.data.model.Episode>() }
@@ -2832,6 +3101,7 @@ fun PlayerScreen(viewModel: MovieViewModel) {
     val isFullscreen = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
     val playerHeight = minOf(screenWidth * (9f / 16f), screenHeight * 0.32f)
     var isControllerVisible by remember { mutableStateOf(true) }
+    var hudInteractionToken by remember { mutableStateOf(0L) }
     var isScreenLocked by remember { mutableStateOf(false) }
     var isNightMode by remember { mutableStateOf(false) }
     var isHardwareDecoder by remember { mutableStateOf(true) }
@@ -2874,7 +3144,9 @@ fun PlayerScreen(viewModel: MovieViewModel) {
     var speedBeforeLongPress by remember { mutableStateOf(1.0f) }
 
     BackHandler {
-        if (activeSheet != null) {
+        if (activeRightDrawer != com.example.ui.screens.player.VishaRightDrawer.NONE) {
+            activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+        } else if (activeSheet != null) {
             activeSheet = null
         } else if (isDownloadSelectionMode) {
             isDownloadSelectionMode = false
@@ -3155,8 +3427,71 @@ fun PlayerScreen(viewModel: MovieViewModel) {
         }
     }
 
+    // Auto-download & cache English + device-language subtitles for this online stream session, deleting on exit/finish
+    LaunchedEffect(streamSessionId, streamUrl) {
+        if (streamUrl.isNotBlank()) {
+            val tracks = com.example.tools.SubtitleCacheManager.resolveAndCacheStreamingSubtitles(
+                context = context,
+                sessionId = streamSessionId,
+                title = subject.name,
+                isTvShow = subject.isTvShow,
+                season = viewModel.currentEpisode?.seasonNumber,
+                episode = viewModel.currentEpisode?.episodeNumber,
+                providerSubs = playInfo.subTitleList
+            )
+            cachedStreamSubTracks = tracks
+            val preferred = tracks.firstOrNull { it.languageCode == "en" } ?: tracks.firstOrNull()
+            if (preferred != null && selectedCachedSubPath == null) {
+                selectedCachedSubPath = preferred.file.absolutePath
+            }
+            if (tracks.isNotEmpty()) {
+                val curPos = exoPlayer.currentPosition
+                if (curPos > 0L) viewModel.playbackProgressMs = curPos
+                subReloadToken++
+            }
+        }
+    }
+
+    // Immediate subtitle cache cleanup on dispose AND when ExoPlayer reaches STATE_ENDED
+    DisposableEffect(streamSessionId) {
+        onDispose {
+            com.example.tools.SubtitleCacheManager.clearSessionSubtitles(context, streamSessionId)
+        }
+    }
+
+    // Sleep timer countdown
+    LaunchedEffect(sleepTimerMinutes) {
+        if (sleepTimerMinutes <= 0) {
+            sleepRemainingMs = 0L
+        } else {
+            sleepRemainingMs = sleepTimerMinutes * 60_000L
+            while (sleepRemainingMs > 0L) {
+                delay(1000L)
+                sleepRemainingMs = (sleepRemainingMs - 1000L).coerceAtLeast(0L)
+            }
+            exoPlayer.pause()
+            viewModel.isPlaying = false
+            sleepTimerMinutes = 0
+            Toast.makeText(context, "Sleep timer ended • Playback paused", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Loop Mode & Mute Sync
+    LaunchedEffect(loopMode) {
+        exoPlayer.repeatMode = when (loopMode) {
+            com.example.ui.screens.player.VishaLoopMode.REPEAT_ALL -> androidx.media3.common.Player.REPEAT_MODE_ALL
+            com.example.ui.screens.player.VishaLoopMode.REPEAT_ONE -> androidx.media3.common.Player.REPEAT_MODE_ONE
+            else -> androidx.media3.common.Player.REPEAT_MODE_OFF
+        }
+        exoPlayer.shuffleModeEnabled = (loopMode == com.example.ui.screens.player.VishaLoopMode.SHUFFLE)
+    }
+
+    LaunchedEffect(isMuted) {
+        exoPlayer.volume = if (isMuted) 0f else 1f
+    }
+
     // Update stream and subtitle configuration
-    LaunchedEffect(streamUrl, subtitleUrl, viewModel.currentEpisode?.episodeId) {
+    LaunchedEffect(streamUrl, subtitleUrl, viewModel.currentEpisode?.episodeId, subReloadToken) {
         if (streamUrl.isNotEmpty()) {
             val defaultUa = when {
                 viewModel.isCastle || streamUrl.contains("fcxmb.com") -> "okhttp/4.9.0"
@@ -3243,18 +3578,39 @@ fun PlayerScreen(viewModel: MovieViewModel) {
             }
 
             val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
-            if (!subtitleUrl.isNullOrEmpty() && !subtitleUrl.startsWith("hls_text:")) {
+            val subConfigs = mutableListOf<MediaItem.SubtitleConfiguration>()
+            cachedStreamSubTracks.forEach { cachedTrack ->
+                if (cachedTrack.file.exists() && cachedTrack.file.length() > 0L) {
+                    val mimeType = if (cachedTrack.format.equals("vtt", ignoreCase = true)) {
+                        MimeTypes.TEXT_VTT
+                    } else {
+                        MimeTypes.APPLICATION_SUBRIP
+                    }
+                    subConfigs.add(
+                        MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(cachedTrack.file))
+                            .setMimeType(mimeType)
+                            .setLanguage(cachedTrack.languageCode)
+                            .setLabel(cachedTrack.displayLabel)
+                            .build()
+                    )
+                }
+            }
+            if (subConfigs.isEmpty() && !subtitleUrl.isNullOrEmpty() && !subtitleUrl.startsWith("hls_text:")) {
                 val mimeType = if (subtitleUrl.endsWith(".vtt", ignoreCase = true)) {
                     MimeTypes.TEXT_VTT
                 } else {
                     MimeTypes.APPLICATION_SUBRIP
                 }
-                val subtitleConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
-                    .setMimeType(mimeType)
-                    .setLanguage(viewModel.selectedSubtitle?.language ?: "en")
-                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                    .build()
-                mediaItemBuilder.setSubtitleConfigurations(listOf(subtitleConfig))
+                subConfigs.add(
+                    MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
+                        .setMimeType(mimeType)
+                        .setLanguage(viewModel.selectedSubtitle?.language ?: "en")
+                        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                        .build()
+                )
+            }
+            if (subConfigs.isNotEmpty()) {
+                mediaItemBuilder.setSubtitleConfigurations(subConfigs)
             }
 
             val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
@@ -3315,12 +3671,15 @@ fun PlayerScreen(viewModel: MovieViewModel) {
 
 
 
-    // Buffering listener
+    // Buffering & STATE_ENDED listener (immediately deletes ephemeral cached stream subtitles when playback ends)
     var isBuffering by remember { mutableStateOf(false) }
-    DisposableEffect(exoPlayer) {
+    DisposableEffect(exoPlayer, streamSessionId) {
         val listener = object : androidx.media3.common.Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 isBuffering = (state == androidx.media3.common.Player.STATE_BUFFERING)
+                if (state == androidx.media3.common.Player.STATE_ENDED) {
+                    com.example.tools.SubtitleCacheManager.clearSessionSubtitles(context, streamSessionId)
+                }
             }
         }
         exoPlayer.addListener(listener)
@@ -3329,10 +3688,10 @@ fun PlayerScreen(viewModel: MovieViewModel) {
         }
     }
 
-    // Auto-hide controller when playing
-    LaunchedEffect(isControllerVisible, viewModel.isPlaying, isSeeking) {
-        if (isControllerVisible && viewModel.isPlaying && !isSeeking) {
-            delay(4000)
+    // Auto-hide controller after 2s of inactivity only while playing
+    LaunchedEffect(isControllerVisible, viewModel.isPlaying, isSeeking, activeRightDrawer, hudInteractionToken) {
+        if (isControllerVisible && viewModel.isPlaying && !isSeeking && activeRightDrawer == com.example.ui.screens.player.VishaRightDrawer.NONE) {
+            delay(2000L)
             isControllerVisible = false
         }
     }
@@ -3395,19 +3754,39 @@ fun PlayerScreen(viewModel: MovieViewModel) {
         }
     }
 
-    // Dynamic subtitle track sync (including embedded HLS text tracks for MX Player)
-    LaunchedEffect(viewModel.selectedSubtitle) {
+    // Dynamic subtitle track sync (local ephemeral cache + embedded HLS text tracks)
+    LaunchedEffect(viewModel.selectedSubtitle, selectedCachedSubPath) {
         try {
+            val cachedTrack = cachedStreamSubTracks.firstOrNull { it.file.absolutePath == selectedCachedSubPath }
             val sub = viewModel.selectedSubtitle
             val builder = exoPlayer.trackSelectionParameters.buildUpon()
-            if (sub == null) {
-                builder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
-            } else if (sub.url.startsWith("hls_text:")) {
-                val langCode = sub.url.removePrefix("hls_text:")
-                builder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
-                if (langCode.isNotBlank()) builder.setPreferredTextLanguage(langCode)
-            } else {
-                builder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_TEXT)
+            when {
+                cachedTrack != null -> {
+                    builder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+                    builder.setPreferredTextLanguage(cachedTrack.languageCode)
+                    val textTracks = exoPlayer.currentTracks.groups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
+                    for (group in textTracks) {
+                        for (i in 0 until group.length) {
+                            val fmt = group.getTrackFormat(i)
+                            if (fmt.label == cachedTrack.displayLabel || fmt.language == cachedTrack.languageCode) {
+                                builder.setOverrideForType(androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, i))
+                                break
+                            }
+                        }
+                    }
+                }
+                sub == null && selectedCachedSubPath == null -> {
+                    builder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
+                }
+                sub != null && sub.url.startsWith("hls_text:") -> {
+                    val langCode = sub.url.removePrefix("hls_text:")
+                    builder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+                    if (langCode.isNotBlank()) builder.setPreferredTextLanguage(langCode)
+                }
+                else -> {
+                    builder.setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+                }
             }
             exoPlayer.trackSelectionParameters = builder.build()
         } catch (_: Exception) {}
@@ -3463,15 +3842,24 @@ fun PlayerScreen(viewModel: MovieViewModel) {
 
     DisposableEffect(Unit) {
         val activity = context as? android.app.Activity
+        val orientationPref = com.example.data.preferences.PreferencesManager(context).playbackOrientation
         if (!subject.isTvShow) {
-            activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            activity?.requestedOrientation = if (orientationPref == com.example.data.preferences.PreferencesManager.ORIENTATION_SYSTEM) {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            } else {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
             activity?.window?.decorView?.systemUiVisibility = (
                 android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
                 or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                 or android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             )
         } else {
-            activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            activity?.requestedOrientation = if (orientationPref == com.example.data.preferences.PreferencesManager.ORIENTATION_SYSTEM) {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            } else {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
         }
         onDispose {
             exoPlayer.release()
@@ -3615,7 +4003,35 @@ fun PlayerScreen(viewModel: MovieViewModel) {
                     modifier = Modifier.fillMaxSize()
                 )
 
-                if (isNightMode) {
+                if (isAudioOnly) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF090C12)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = Icons.Filled.Headphones,
+                                contentDescription = "Audio Only Mode",
+                                tint = com.example.ui.theme.OneUiBlue,
+                                modifier = Modifier.size(48.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Audio-Only Background Mode",
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Tap headphones icon in controls to restore video",
+                                color = Color.White.copy(alpha = 0.65f),
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
+                } else if (isNightMode) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -3767,7 +4183,13 @@ fun PlayerScreen(viewModel: MovieViewModel) {
                         .pointerInput(isScreenLocked) {
                             detectTapGestures(
                                 onTap = {
-                                    isControllerVisible = !isControllerVisible
+                                    if (activeRightDrawer != com.example.ui.screens.player.VishaRightDrawer.NONE || isControllerVisible) {
+                                        activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                                        isControllerVisible = false
+                                    } else {
+                                        isControllerVisible = true
+                                        hudInteractionToken = System.currentTimeMillis()
+                                    }
                                 },
                                 onDoubleTap = if (isScreenLocked) null else { tapOffset: androidx.compose.ui.geometry.Offset ->
                                     val width = size.width.toFloat()
@@ -3979,42 +4401,6 @@ fun PlayerScreen(viewModel: MovieViewModel) {
                     }
                 }
 
-                // Long-Press 2X Speed HUD Pill Overlay (YouTube / MX Player style)
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = isLongPressFastForwarding,
-                    enter = fadeIn(tween(120)) + scaleIn(tween(120)),
-                    exit = fadeOut(tween(200)),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 28.dp)
-                ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color.Black.copy(alpha = 0.75f))
-                    .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(20.dp))
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Filled.FastForward,
-                        contentDescription = "2x Speed",
-                        tint = Color(0xFF2DD4BF),
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "2X Speed",
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.5.sp
-                    )
-                }
-            }
-        }
-
         // Swipe Gesture HUD Overlay (Compact top pill: Volume 0-200% & Brightness 0-100%)
                 GestureIndicatorHud(
                     gestureIndicatorType = gestureIndicatorType,
@@ -4053,224 +4439,32 @@ fun PlayerScreen(viewModel: MovieViewModel) {
                                 )
                             }
                         }
-                    } else if (isFullscreen) {
-                        // Fullscreen Controls Overlay (Matches Reference Image 3)
-                        Box(modifier = Modifier.fillMaxSize()) {
-                            // Top Bar: Back, Title + Episode Subtitle, Night Mode, Lock, HW Badge, Settings
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .align(Alignment.TopStart)
-                                    .background(
-                                        Brush.verticalGradient(
-                                            colors = listOf(Color.Black.copy(alpha = 0.8f), Color.Transparent)
-                                        )
-                                    )
-                                    .statusBarsPadding()
-                                    .clickable(enabled = false) {}
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                ) {
-                                    IconButton(onClick = {
-                                        val activity = context as? android.app.Activity
-                                        if (!subject.isTvShow) {
-                                            viewModel.playInfo = null
-                                            activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                            activity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
-                                        } else {
-                                            activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                            activity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
-                                        }
-                                    }) {
-                                        Icon(
-                                            imageVector = Icons.Filled.ArrowBack,
-                                            contentDescription = "Exit Fullscreen",
-                                            tint = Color.White
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Column {
-                                        Text(
-                                            text = subject.name,
-                                            color = Color.White,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        val epSub = if (subject.isTvShow) {
-                                            viewModel.currentEpisode?.let { ep ->
-                                                "${ep.episodeNumber}. ${ep.title.ifEmpty { "E${ep.episodeNumber}" }}"
-                                            } ?: "Season ${viewModel.selectedSeason}"
-                                        } else null
-                                        if (epSub != null) {
-                                            Text(
-                                                text = epSub,
-                                                color = Color.White.copy(alpha = 0.7f),
-                                                fontSize = 11.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    // Cast to TV button
-                                    IconButton(onClick = {
-                                        if (castButtonRef != null) {
-                                            castButtonRef?.performClick()
-                                        } else {
-                                            Toast.makeText(context, "Searching for Cast devices...", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }) {
-                                        Icon(
-                                            imageVector = if (isCastConnected) Icons.Filled.CastConnected else Icons.Filled.Cast,
-                                            contentDescription = "Cast to TV",
-                                            tint = if (isCastConnected) Color(0xFF10B981) else Color.White,
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                    }
-
-                                    // Night mode / Screen Dim
-                                    IconButton(onClick = { isNightMode = !isNightMode }) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Bedtime,
-                                            contentDescription = "Night Mode",
-                                            tint = if (isNightMode) Color(0xFFFBBF24) else Color.White,
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                    }
-
-                                    // Lock Screen Controls
-                                    IconButton(onClick = { isScreenLocked = true }) {
-                                        Icon(
-                                            imageVector = Icons.Filled.LockOpen,
-                                            contentDescription = "Lock Screen",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                    }
-
-                                    // HW / SW Decoder Badge Toggle
-                                    Surface(
-                                        shape = RoundedCornerShape(4.dp),
-                                        color = if (isHardwareDecoder) Color.White.copy(alpha = 0.18f) else CinematicRed.copy(alpha = 0.35f),
-                                        border = BorderStroke(1.dp, if (isHardwareDecoder) Color.White.copy(alpha = 0.35f) else CinematicRed),
-                                        modifier = Modifier
-                                            .padding(horizontal = 4.dp)
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .clickable {
-                                                isHardwareDecoder = !isHardwareDecoder
-                                                val modeName = if (isHardwareDecoder) "Hardware Decoder (HW)" else "Software Decoder (SW)"
-                                                Toast.makeText(context, modeName, Toast.LENGTH_SHORT).show()
-                                            }
-                                    ) {
-                                        Text(
-                                            text = if (isHardwareDecoder) "HW" else "SW",
-                                            color = Color.White,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Center Controls: Rewind 10s, Large Play/Pause, Forward 10s
-                            Row(
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .clickable(enabled = false) {},
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(48.dp)
-                            ) {
-                                // -10s
-                                Box(
-                                    modifier = Modifier
-                                        .size(52.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.45f))
-                                        .clickable {
-                                            val target = (exoPlayer.currentPosition - 10000L).coerceAtLeast(0L)
-                                            exoPlayer.seekTo(target)
-                                            currentProgressMs = target
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Replay10,
-                                        contentDescription = "Rewind 10s",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(32.dp)
-                                    )
-                                }
-
-                                // Center Play / Pause (Large)
-                                Box(
-                                    modifier = Modifier
-                                        .size(68.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.28f))
-                                        .clickable {
-                                            if (exoPlayer.isPlaying) {
-                                                exoPlayer.pause()
-                                                viewModel.isPlaying = false
-                                            } else {
-                                                exoPlayer.play()
-                                                viewModel.isPlaying = true
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = if (viewModel.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                        contentDescription = "Play/Pause",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(42.dp)
-                                    )
-                                }
-
-                                // +10s
-                                Box(
-                                    modifier = Modifier
-                                        .size(52.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.45f))
-                                        .clickable {
-                                            val target = (exoPlayer.currentPosition + 10000L).coerceAtMost(durationMs)
-                                            exoPlayer.seekTo(target)
-                                            currentProgressMs = target
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Forward10,
-                                        contentDescription = "Forward 10s",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(32.dp)
-                                    )
-                                }
-                            }
-
-                            // Center Buffering Spinner
-                            if (isBuffering) {
-                                CircularProgressIndicator(
-                                    color = CinematicRed,
-                                    modifier = Modifier
-                                        .align(Alignment.Center)
-                                        .size(52.dp)
+                    } else {
+                        val isTvShow = subject.isTvShow || viewModel.episodesList.isNotEmpty()
+                        val epSub = if (subject.isTvShow) {
+                            viewModel.currentEpisode?.let { ep ->
+                                "${ep.episodeNumber}. ${ep.title.ifEmpty { "E${ep.episodeNumber}" }}"
+                            } ?: "Season ${viewModel.selectedSeason}"
+                        } else null
+                        val fitText = when (currentResizeMode) {
+                            androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom"
+                            androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Stretch"
+                            else -> "Fit"
+                        }
+                        val forYouThumbs = remember(forYouPlayerMovies, subject.id) {
+                            forYouPlayerMovies.map { m ->
+                                com.example.ui.screens.player.VishaThumbItem(
+                                    id = m.id,
+                                    title = m.name,
+                                    thumbnailModel = m.backdrop?.ifBlank { null } ?: m.poster,
+                                    isSelected = m.id == subject.id
                                 )
                             }
+                        }
 
-                            // Floating "Next Episode" Button in the last 5 minutes (300,000ms) for TV Shows
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            // Floating "Next Episode" pill in the last 5 minutes for TV Shows
                             val remainingMs = durationMs - currentProgressMs
-                            val isTvShow = subject.isTvShow || viewModel.episodesList.isNotEmpty()
                             val currentEp = viewModel.currentEpisode
                             val hasNextEp = remember(currentEp, viewModel.episodesList) {
                                 if (currentEp != null) {
@@ -4278,12 +4472,11 @@ fun PlayerScreen(viewModel: MovieViewModel) {
                                     idx != -1 && idx < viewModel.episodesList.size - 1
                                 } else false
                             }
-
-                            if (isTvShow && hasNextEp && durationMs > 0 && remainingMs in 1L..300_000L) {
+                            if (isFullscreen && isTvShow && hasNextEp && durationMs > 0 && remainingMs in 1L..300_000L) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomEnd)
-                                        .padding(end = 24.dp, bottom = 96.dp)
+                                        .padding(end = 24.dp, bottom = 128.dp)
                                         .clip(RoundedCornerShape(24.dp))
                                         .background(Color.Black.copy(alpha = 0.85f))
                                         .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(24.dp))
@@ -4301,490 +4494,217 @@ fun PlayerScreen(viewModel: MovieViewModel) {
                                         Icon(
                                             imageVector = Icons.Filled.SkipNext,
                                             contentDescription = "Next Episode",
-                                            tint = CinematicRed,
+                                            tint = com.example.ui.theme.OneUiBlue,
                                             modifier = Modifier.size(20.dp)
                                         )
                                     }
                                 }
                             }
 
-                            // Bottom Controls: Scrub Bar + Quick Actions Bar
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .align(Alignment.BottomStart)
-                                    .background(
-                                        Brush.verticalGradient(
-                                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f))
-                                        )
-                                    )
-                                    .navigationBarsPadding()
-                                    .clickable(enabled = false) {}
-                                    .padding(bottom = 6.dp)
-                            ) {
-                                // Floating Seek Preview Popup
-                                androidx.compose.animation.AnimatedVisibility(
-                                    visible = isSeeking,
-                                    enter = fadeIn(tween(120)) + scaleIn(tween(120)),
-                                    exit = fadeOut(tween(120))
+                            // W2G Guest "Sync with host" pill in portrait watch party
+                            if (!isFullscreen && viewModel.isAniFam && viewModel.activeW2GRoom != null && !viewModel.isHostingW2G && viewModel.isGuestWatchingOnOwn) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = Color(0xFFEF4444),
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .statusBarsPadding()
+                                        .padding(top = 48.dp, end = 12.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .clickable {
+                                            viewModel.isGuestWatchingOnOwn = false
+                                            val state = viewModel.activeW2GRoom?.state
+                                            val targetPosMs = (state?.positionSeconds ?: 0) * 1000L
+                                            exoPlayer.seekTo(targetPosMs)
+                                            val hostPlaying = state?.playing == true
+                                            exoPlayer.playWhenReady = hostPlaying
+                                            viewModel.isPlaying = hostPlaying
+                                        }
                                 ) {
                                     Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 24.dp),
-                                        verticalAlignment = Alignment.Bottom
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 16.dp)
-                                        ) {
-                                            SeekPreviewPopup(
-                                                seekMs = seekPositionMs,
-                                                fraction = seekFraction,
-                                                previewPlayer = previewPlayer
-                                            )
-                                        }
-                                    }
-                                }
-
-                                // Timeline Row: Time Left, Slider, Duration Right
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 20.dp, vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = formatTime(if (isSeeking) seekPositionMs else currentProgressMs),
-                                        color = Color.White,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-
-                                    VideoProgressBar(
-                                        currentPositionMs = if (isSeeking) seekPositionMs else currentProgressMs,
-                                        durationMs = durationMs,
-                                        onSeek = { seekPositionMs = it },
-                                        onSeekFinished = { targetMs ->
-                                            lastSeekFinishedTime = System.currentTimeMillis()
-                                            currentProgressMs = targetMs
-                                            exoPlayer.seekTo(targetMs)
-                                        },
-                                        onSeekingChanged = { seeking, ms, frac ->
-                                            isSeeking = seeking
-                                            if (seeking) isControllerVisible = true
-                                            seekPositionMs = ms
-                                            seekFraction = frac
-                                        },
-                                        enabled = true,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(horizontal = 12.dp)
-                                    )
-
-                                    Text(
-                                        text = formatTime(durationMs),
-                                        color = Color.White.copy(alpha = 0.8f),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
-
-                                // Fullscreen Quick Actions Row (Audio, Subtitle, Speed, PIP, Quality, Fit, Episodes)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceEvenly
-                                ) {
-                                    // 1. Audio
-                                    val audioLabel = viewModel.selectedResource?.name?.replace("dub", "", ignoreCase = true)?.trim()?.takeIf { it.isNotEmpty() } ?: "Auto"
-                                    FullscreenQuickActionButton(
-                                        icon = Icons.Filled.GraphicEq,
-                                        label = audioLabel,
-                                        onClick = { activeSheet = "language" }
-                                    )
-
-                                    // 2. Subtitle
-                                    val subLabel = viewModel.selectedSubtitle?.language?.take(6) ?: "None"
-                                    FullscreenQuickActionButton(
-                                        icon = Icons.Filled.Subtitles,
-                                        label = subLabel,
-                                        onClick = { activeSheet = "subtitle" }
-                                    )
-
-                                    // 3. Playback Speed
-                                    val currentSpeed = exoPlayer.playbackParameters.speed
-                                    val speedLabel = if (currentSpeed == 1.0f) "1.0x" else "${currentSpeed}x"
-                                    FullscreenQuickActionButton(
-                                        icon = Icons.Filled.Speed,
-                                        label = speedLabel,
-                                        onClick = { activeSheet = "speed" }
-                                    )
-
-                                    // 4. PIP
-                                    FullscreenQuickActionButton(
-                                        icon = Icons.Filled.PictureInPictureAlt,
-                                        label = "PIP",
-                                        onClick = {
-                                            val activity = context as? android.app.Activity
-                                            if (activity != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                                                activity.enterPictureInPictureMode(
-                                                    android.app.PictureInPictureParams.Builder().build()
-                                                )
-                                            }
-                                        }
-                                    )
-
-                                    // 5. Video Quality
-                                    val qName = viewModel.selectedStream?.quality?.takeIf { it.isNotEmpty() } ?: "Auto"
-                                    FullscreenQuickActionButton(
-                                        badge = if (qName.contains("1080") || qName.contains("4k", ignoreCase = true)) "HD" else "SD",
-                                        label = qName,
-                                        onClick = { activeSheet = "quality" }
-                                    )
-
-                                    // 6. Fit / Aspect Ratio
-                                    val fitText = when (currentResizeMode) {
-                                        androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom"
-                                        androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Stretch"
-                                        else -> "Fit"
-                                    }
-                                    FullscreenQuickActionButton(
-                                        icon = Icons.Filled.AspectRatio,
-                                        label = fitText,
-                                        onClick = {
-                                            currentResizeMode = when (currentResizeMode) {
-                                                androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                                androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL
-                                                else -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                            }
-                                            mainPlayerViewRef?.resizeMode = currentResizeMode
-                                        }
-                                    )
-
-                                    // 7. Episodes Button
-                                    if (subject.isTvShow || viewModel.episodesList.isNotEmpty()) {
-                                        FullscreenQuickActionButton(
-                                            icon = Icons.AutoMirrored.Filled.PlaylistPlay,
-                                            label = "Episodes",
-                                            onClick = { activeSheet = "episodes" }
+                                        Icon(
+                                            imageVector = Icons.Filled.Refresh,
+                                            contentDescription = "Sync with host",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Sync with host",
+                                            color = Color.White,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
                                         )
                                     }
                                 }
                             }
-                        }
-                    } else {
-                        // Portrait Mode Controller
-                        Box(modifier = Modifier.fillMaxSize()) {
-                            // Top Bar: Back button on the left, Settings gear on the right
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .align(Alignment.TopStart)
-                                    .background(
-                                        Brush.verticalGradient(
-                                            colors = listOf(Color.Black.copy(alpha = 0.5f), Color.Transparent)
-                                        )
+
+                            com.example.ui.screens.player.VishaPlayerHud(
+                                title = subject.name,
+                                subtitleInfo = epSub,
+                                isPlaying = viewModel.isPlaying,
+                                isBuffering = isBuffering,
+                                isFullscreen = isFullscreen,
+                                isMuted = isMuted,
+                                isAudioOnly = isAudioOnly,
+                                currentSpeed = selectedSpeed,
+                                resizeLabel = fitText,
+                                currentPositionMs = currentProgressMs,
+                                durationMs = durationMs,
+                                isSeeking = isSeeking,
+                                seekPositionMs = seekPositionMs,
+                                forYouThumbs = forYouThumbs,
+                                showCastButton = viewModel.activeW2GRoom == null,
+                                isCastConnected = isCastConnected,
+                                showRotateButton = true,
+                                showEpisodesButton = isTvShow,
+                                seekPreviewContent = {
+                                    SeekPreviewPopup(
+                                        seekMs = seekPositionMs,
+                                        fraction = seekFraction,
+                                        previewPlayer = previewPlayer
                                     )
-                                    .statusBarsPadding()
-                                    .clickable(enabled = false) {} // block click-through
-                                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                if (viewModel.activeW2GRoom == null) {
-                                    IconButton(onClick = {
+                                },
+                                onBackClick = {
+                                    if (isFullscreen) {
+                                        if (!subject.isTvShow) {
+                                            viewModel.playInfo = null
+                                            activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                            activity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
+                                        } else {
+                                            activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                            activity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
+                                        }
+                                    } else {
                                         if (viewModel.activeW2GRoom != null) {
                                             viewModel.leaveActiveW2GRoom()
                                             viewModel.selectedSubject = null
                                         }
                                         viewModel.playInfo = null
-                                        val activity = context as? android.app.Activity
-                                        if (activity != null) {
-                                            activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                            activity.window.decorView.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
-                                        }
-                                    }) {
-                                        Icon(
-                                            Icons.Filled.ArrowBack,
-                                            contentDescription = "Close Player",
-                                            tint = Color.White
-                                        )
+                                        activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                        activity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
                                     }
-                                } else {
-                                    Spacer(modifier = Modifier.size(36.dp))
-                                }
-                                
-                                // Top Right Icons: Sync with host, Download, Settings
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (viewModel.isAniFam && viewModel.activeW2GRoom != null && !viewModel.isHostingW2G && viewModel.isGuestWatchingOnOwn) {
-                                        Surface(
-                                            shape = RoundedCornerShape(16.dp),
-                                            color = Color(0xFFEF4444),
-                                            modifier = Modifier
-                                                .padding(end = 8.dp)
-                                                .clip(RoundedCornerShape(16.dp))
-                                                .clickable {
-                                                    viewModel.isGuestWatchingOnOwn = false
-                                                    val state = viewModel.activeW2GRoom?.state
-                                                    val targetPosMs = (state?.positionSeconds ?: 0) * 1000L
-                                                    exoPlayer.seekTo(targetPosMs)
-                                                    val hostPlaying = state?.playing == true
-                                                    exoPlayer.playWhenReady = hostPlaying
-                                                    viewModel.isPlaying = hostPlaying
-                                                }
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.Refresh,
-                                                    contentDescription = "Sync with host",
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(13.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text(
-                                                    text = "Sync with host",
-                                                    color = Color.White,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
+                                },
+                                onCastClick = {
+                                    if (castButtonRef != null) {
+                                        castButtonRef?.performClick()
+                                    } else {
+                                        Toast.makeText(context, "Searching for Cast devices...", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                onOpenCcDrawer = {
+                                    isControllerVisible = true
+                                    activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.SUBTITLE
+                                },
+                                onOpenToolsDrawer = {
+                                    isControllerVisible = true
+                                    activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.TOOLS
+                                },
+                                onRewind10 = {
+                                    val target = (exoPlayer.currentPosition - 10000L).coerceAtLeast(0L)
+                                    exoPlayer.seekTo(target)
+                                    currentProgressMs = target
+                                },
+                                onTogglePlayPause = {
+                                    if (viewModel.isAniFam && viewModel.activeW2GRoom != null && !viewModel.isHostingW2G) {
+                                        viewModel.isGuestWatchingOnOwn = true
+                                    }
+                                    if (exoPlayer.isPlaying) {
+                                        exoPlayer.pause()
+                                        viewModel.isPlaying = false
+                                        if (viewModel.isAniFam && viewModel.activeW2GRoom != null && viewModel.isHostingW2G) {
+                                            val posSec = (exoPlayer.currentPosition / 1000).toInt().coerceAtLeast(0)
+                                            viewModel.syncW2GPlayback("pause", posSec)
+                                        }
+                                    } else {
+                                        exoPlayer.play()
+                                        viewModel.isPlaying = true
+                                        if (viewModel.isAniFam && viewModel.activeW2GRoom != null && viewModel.isHostingW2G) {
+                                            val posSec = (exoPlayer.currentPosition / 1000).toInt().coerceAtLeast(0)
+                                            viewModel.syncW2GPlayback("play", posSec)
                                         }
                                     }
-
-                                    if (viewModel.activeW2GRoom == null) {
-                                        IconButton(onClick = {
-                                            if (castButtonRef != null) {
-                                                castButtonRef?.performClick()
-                                            } else {
-                                                Toast.makeText(context, "Searching for Cast devices...", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }) {
-                                            Icon(
-                                                imageVector = if (isCastConnected) Icons.Filled.CastConnected else Icons.Filled.Cast,
-                                                contentDescription = "Cast to TV",
-                                                tint = if (isCastConnected) Color(0xFF10B981) else Color.White,
-                                                modifier = Modifier.size(22.dp)
+                                },
+                                onForward10 = {
+                                    val target = (exoPlayer.currentPosition + 10000L).coerceAtMost(durationMs)
+                                    exoPlayer.seekTo(target)
+                                    currentProgressMs = target
+                                },
+                                onSeek = { seekPositionMs = it },
+                                onSeekFinished = { targetMs ->
+                                    lastSeekFinishedTime = System.currentTimeMillis()
+                                    currentProgressMs = targetMs
+                                    if (viewModel.isAniFam && viewModel.activeW2GRoom != null && !viewModel.isHostingW2G) {
+                                        viewModel.isGuestWatchingOnOwn = true
+                                    }
+                                    exoPlayer.seekTo(targetMs)
+                                    if (viewModel.isAniFam && viewModel.activeW2GRoom != null && viewModel.isHostingW2G) {
+                                        val posSec = (targetMs / 1000).toInt().coerceAtLeast(0)
+                                        viewModel.syncW2GPlayback("seek", posSec)
+                                    }
+                                },
+                                onSeekingChanged = { seeking, ms, frac ->
+                                    isSeeking = seeking
+                                    if (seeking) isControllerVisible = true
+                                    seekPositionMs = ms
+                                    seekFraction = frac
+                                },
+                                onLockClick = { isScreenLocked = true },
+                                onToggleMute = { isMuted = !isMuted },
+                                onRotateClick = {
+                                    if (isFullscreen) {
+                                        activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                        activity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
+                                    } else {
+                                        activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                                        activity?.window?.decorView?.systemUiVisibility = (
+                                            android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                                                or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                                or android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                                             )
-                                        }
-
-                                        IconButton(onClick = {
-                                            val safeTitle = if (subject.isTvShow) {
-                                                "${subject.name} S${viewModel.selectedSeason}E${viewModel.currentEpisode?.episodeNumber}"
-                                            } else {
-                                                subject.name
-                                            }
-                                            val bestStream = viewModel.playInfo?.streamList?.let { viewModel.selectHighestQualityStream(it) }
-                                            val targetStream = if (viewModel.isAniFam) (viewModel.selectedStream ?: bestStream) else (bestStream ?: viewModel.selectedStream)
-                                            val dlUrl = targetStream?.url?.takeIf { it.isNotEmpty() && !it.contains("b164fbfb4347792950bdfbfb563d39d9.mp4") } ?: streamUrl
-                                            val cookies = targetStream?.cookie ?: viewModel.selectedStream?.cookie ?: ""
-                                            viewModel.startDownload(context, subject, safeTitle, dlUrl, cookies, viewModel.playInfo?.subTitleList ?: emptyList())
-                                        }) {
-                                            Icon(
-                                                Icons.Filled.Download,
-                                                contentDescription = "Download Video",
-                                                tint = Color.White
-                                            )
-                                        }
                                     }
-                                    
-                                    if (viewModel.activeW2GRoom == null) {
-                                        IconButton(onClick = {
-                                            activeSheet = "player_settings"
-                                        }) {
-                                            Icon(
-                                                Icons.Filled.Settings,
-                                                contentDescription = "Player Settings",
-                                                tint = Color.White
-                                            )
-                                        }
+                                },
+                                onCycleAspect = {
+                                    currentResizeMode = when (currentResizeMode) {
+                                        androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                        androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                        else -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
                                     }
+                                    mainPlayerViewRef?.resizeMode = currentResizeMode
+                                },
+                                onCycleSpeed = {
+                                    selectedSpeed = when (selectedSpeed) {
+                                        1.0f -> 1.25f
+                                        1.25f -> 1.5f
+                                        1.5f -> 2.0f
+                                        2.0f -> 0.5f
+                                        0.5f -> 0.75f
+                                        else -> 1.0f
+                                    }
+                                },
+                                onToggleAudioOnly = { isAudioOnly = !isAudioOnly },
+                                onPipClick = {
+                                    if (activity != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                        activity.enterPictureInPictureMode(
+                                            android.app.PictureInPictureParams.Builder().build()
+                                        )
+                                    }
+                                },
+                                onEpisodesClick = { activeSheet = "episodes" },
+                                onSelectThumbItem = { thumb ->
+                                    val target = forYouPlayerMovies.firstOrNull { it.id == thumb.id }
+                                    if (target != null && target.id != subject.id) {
+                                        com.example.tools.SubtitleCacheManager.clearSessionSubtitles(context, streamSessionId)
+                                        viewModel.switchToSubjectAndPlay(target)
+                                    }
+                                },
+                                onInteraction = {
+                                    hudInteractionToken = System.currentTimeMillis()
                                 }
-                            }
-
-                            // Center Buffering Spinner (if loading)
-                            if (isBuffering) {
-                                CircularProgressIndicator(
-                                    color = CinematicRed,
-                                    modifier = Modifier
-                                        .align(Alignment.Center)
-                                        .size(48.dp)
-                                )
-                            }
-
-                            // Bottom Controls: Floating Seek Preview + Controls Row
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .align(Alignment.BottomStart)
-                                    .background(
-                                        Brush.verticalGradient(
-                                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))
-                                        )
-                                    )
-                                    .clickable(enabled = false) {} // block click-through
-                            ) {
-                                // Floating Seek Preview Popup
-                                androidx.compose.animation.AnimatedVisibility(
-                                    visible = isSeeking,
-                                    enter = fadeIn(tween(120)) + scaleIn(tween(120)),
-                                    exit = fadeOut(tween(120))
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp),
-                                        verticalAlignment = Alignment.Bottom
-                                    ) {
-                                        Spacer(modifier = Modifier.size(32.dp))
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .padding(horizontal = 8.dp)
-                                        ) {
-                                            SeekPreviewPopup(
-                                                seekMs = seekPositionMs,
-                                                fraction = seekFraction,
-                                                previewPlayer = previewPlayer
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.width(120.dp))
-                                    }
-                                }
-
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    // Play/Pause Button
-                                    IconButton(
-                                        onClick = {
-                                            if (viewModel.isAniFam && viewModel.activeW2GRoom != null && !viewModel.isHostingW2G) {
-                                                viewModel.isGuestWatchingOnOwn = true
-                                            }
-                                            if (exoPlayer.isPlaying) {
-                                                exoPlayer.pause()
-                                                viewModel.isPlaying = false
-                                                if (viewModel.isAniFam && viewModel.activeW2GRoom != null && viewModel.isHostingW2G) {
-                                                    val posSec = (exoPlayer.currentPosition / 1000).toInt().coerceAtLeast(0)
-                                                    viewModel.syncW2GPlayback("pause", posSec)
-                                                }
-                                            } else {
-                                                exoPlayer.play()
-                                                viewModel.isPlaying = true
-                                                if (viewModel.isAniFam && viewModel.activeW2GRoom != null && viewModel.isHostingW2G) {
-                                                    val posSec = (exoPlayer.currentPosition / 1000).toInt().coerceAtLeast(0)
-                                                    viewModel.syncW2GPlayback("play", posSec)
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(
-                                            if (viewModel.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                            contentDescription = "Play/Pause",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(24.dp)
-                                        )
-                                    }
-
-                                    // Video Progress Bar
-                                    VideoProgressBar(
-                                        currentPositionMs = if (isSeeking) seekPositionMs else currentProgressMs,
-                                        durationMs = durationMs,
-                                        onSeek = { seekPositionMs = it },
-                                        onSeekFinished = { targetMs ->
-                                            lastSeekFinishedTime = System.currentTimeMillis()
-                                            currentProgressMs = targetMs
-                                            if (viewModel.isAniFam && viewModel.activeW2GRoom != null && !viewModel.isHostingW2G) {
-                                                viewModel.isGuestWatchingOnOwn = true
-                                            }
-                                            exoPlayer.seekTo(targetMs)
-                                            if (viewModel.isAniFam && viewModel.activeW2GRoom != null && viewModel.isHostingW2G) {
-                                                val posSec = (targetMs / 1000).toInt().coerceAtLeast(0)
-                                                viewModel.syncW2GPlayback("seek", posSec)
-                                            }
-                                        },
-                                        onSeekingChanged = { seeking, ms, frac ->
-                                            isSeeking = seeking
-                                            if (seeking) {
-                                                isControllerVisible = true
-                                            }
-                                            seekPositionMs = ms
-                                            seekFraction = frac
-                                        },
-                                        enabled = true,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(horizontal = 8.dp)
-                                    )
-
-                                    // Position / Duration text
-                                    Text(
-                                        text = "${formatTime(if (isSeeking) seekPositionMs else currentProgressMs)}/${formatTime(durationMs)}",
-                                        color = Color.White,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-
-                                    Spacer(modifier = Modifier.width(12.dp))
-
-                                    // PIP Button
-                                    IconButton(
-                                        onClick = {
-                                            val activity = context as? android.app.Activity
-                                            if (activity != null) {
-                                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                                                    activity.enterPictureInPictureMode(
-                                                        android.app.PictureInPictureParams.Builder().build()
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.PictureInPicture,
-                                            contentDescription = "PiP Mode",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-
-                                    Spacer(modifier = Modifier.width(8.dp))
-
-                                    // Fullscreen Toggle Button
-                                    IconButton(
-                                        onClick = {
-                                            val activity = context as? android.app.Activity
-                                            if (activity != null) {
-                                                activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                                                activity.window.decorView.systemUiVisibility = (
-                                                    android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
-                                                    or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                                                    or android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                                                )
-                                            }
-                                        },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Fullscreen,
-                                            contentDescription = "Toggle Fullscreen",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                    }
-                                }
-                            }
+                            )
                         }
                     }
                 }
@@ -6216,8 +6136,199 @@ fun PlayerScreen(viewModel: MovieViewModel) {
                 }
             }
         }
+        }
+
+        // Visha Tools Side Drawer (⋮ Menu)
+        com.example.ui.screens.player.VishaToolsSideDrawer(
+            visible = activeRightDrawer == com.example.ui.screens.player.VishaRightDrawer.TOOLS && !isInPip,
+            isFullscreen = isFullscreen,
+            sleepTimerMinutes = sleepTimerMinutes,
+            sleepRemainingMs = sleepRemainingMs,
+            loopMode = loopMode,
+            isEqActive = com.example.player.AudioPlayerManager.eqEnabled,
+            isFavourite = isFavoriteSubject,
+            showDeleteAction = false,
+            onSelectTimerMinutes = { mins -> sleepTimerMinutes = mins },
+            onSelectLoopMode = { mode -> loopMode = mode },
+            onAudioTrackClick = {
+                activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                activeSheet = "language"
+            },
+            onEqualizerClick = {
+                activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                showVishaEqualizer = true
+            },
+            onFavouriteClick = { viewModel.toggleFavorite(subject) },
+            onShareClick = {
+                activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_TEXT, "Watch ${subject.name} on DMXplay+")
+                }
+                context.startActivity(android.content.Intent.createChooser(shareIntent, "Share ${subject.name}"))
+            },
+            onInfoClick = {
+                activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                showVishaInfoDialog = true
+            },
+            onGestureClick = {
+                activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                showVishaGestureDialog = true
+            },
+            onSecondaryActionClick = {
+                activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                val safeTitle = if (subject.isTvShow) {
+                    "${subject.name} S${viewModel.selectedSeason}E${viewModel.currentEpisode?.episodeNumber ?: 1}"
+                } else {
+                    subject.name
+                }
+                val bestStream = viewModel.playInfo?.streamList?.let { viewModel.selectHighestQualityStream(it) }
+                val targetStream = if (viewModel.isAniFam) (viewModel.selectedStream ?: bestStream) else (bestStream ?: viewModel.selectedStream)
+                val dlUrl = targetStream?.url?.takeIf { it.isNotEmpty() && !it.contains("b164fbfb4347792950bdfbfb563d39d9.mp4") } ?: streamUrl
+                val cookies = targetStream?.cookie ?: viewModel.selectedStream?.cookie ?: ""
+                viewModel.startDownload(context, subject, safeTitle, dlUrl, cookies, viewModel.playInfo?.subTitleList ?: emptyList())
+                Toast.makeText(context, "Download started (with English & device subtitles)", Toast.LENGTH_SHORT).show()
+            },
+            secondaryActionLabel = "Download",
+            secondaryActionIcon = Icons.Outlined.Download,
+            onDeleteOrDismissClick = {
+                activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                Toast.makeText(context, "Quality: ${viewModel.selectedStream?.quality ?: "Auto"}", Toast.LENGTH_SHORT).show()
+                activeSheet = "quality"
+            },
+            onDismiss = {
+                activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                isControllerVisible = false
+            }
+        )
+
+        // Visha Subtitle Side Drawer (`CC`) with Select Subtitle & Auto-Cached OpenSubtitles Download
+        val combinedSubtitleOptions = remember(cachedStreamSubTracks, playInfo.subTitleList, selectedCachedSubPath, viewModel.selectedSubtitle) {
+            val cachedOpts = cachedStreamSubTracks.map { tr ->
+                com.example.ui.screens.player.VishaSubtitleOption(
+                    id = "cached_${tr.file.absolutePath}",
+                    label = tr.displayLabel,
+                    languageCode = tr.languageCode,
+                    isSelected = selectedCachedSubPath == tr.file.absolutePath,
+                    badge = "Cached (${tr.sourceTag})"
+                )
+            }
+            val providerOpts = playInfo.subTitleList
+                .filter { p -> cachedStreamSubTracks.none { it.displayLabel.equals(p.language, ignoreCase = true) } }
+                .map { p ->
+                    com.example.ui.screens.player.VishaSubtitleOption(
+                        id = "prov_${p.language}_${p.url}",
+                        label = p.language,
+                        languageCode = p.language,
+                        isSelected = selectedCachedSubPath == null && viewModel.selectedSubtitle?.url == p.url,
+                        badge = if (p.url.startsWith("hls_text:")) "Embedded" else "Online"
+                    )
+                }
+            cachedOpts + providerOpts
+        }
+
+        com.example.ui.screens.player.VishaSubtitleSideDrawer(
+            visible = activeRightDrawer == com.example.ui.screens.player.VishaRightDrawer.SUBTITLE && !isInPip,
+            isFullscreen = isFullscreen,
+            subtitleOptions = combinedSubtitleOptions,
+            isDownloadingSubtitles = isDownloadingSub,
+            statusMessage = subStatusMsg,
+            onSelectSubtitleOption = { opt ->
+                if (opt == null) {
+                    selectedCachedSubPath = null
+                    viewModel.selectedSubtitle = null
+                } else if (opt.id.startsWith("cached_")) {
+                    selectedCachedSubPath = opt.id.removePrefix("cached_")
+                    viewModel.selectedSubtitle = playInfo.subTitleList.firstOrNull {
+                        it.language.equals(opt.label, ignoreCase = true)
+                    } ?: com.example.data.model.SubtitleItem(language = opt.label, url = "")
+                } else {
+                    selectedCachedSubPath = null
+                    viewModel.selectedSubtitle = playInfo.subTitleList.firstOrNull { "prov_${it.language}_${it.url}" == opt.id }
+                }
+                isControllerVisible = false
+            },
+            onDownloadLanguageCode = { langCode ->
+                streamCoroutineScope.launch {
+                    isDownloadingSub = true
+                    subStatusMsg = null
+                    val downloaded = com.example.tools.SubtitleCacheManager.fetchSubtitleTrackOnDemand(
+                        context = context,
+                        sessionId = streamSessionId,
+                        title = subject.name,
+                        languageCode = langCode,
+                        isTvShow = subject.isTvShow,
+                        season = viewModel.currentEpisode?.seasonNumber,
+                        episode = viewModel.currentEpisode?.episodeNumber
+                    )
+                    isDownloadingSub = false
+                    if (downloaded != null) {
+                        cachedStreamSubTracks = (cachedStreamSubTracks + downloaded).distinctBy { it.file.absolutePath }
+                        selectedCachedSubPath = downloaded.file.absolutePath
+                        val curPos = exoPlayer.currentPosition
+                        if (curPos > 0L) viewModel.playbackProgressMs = curPos
+                        subReloadToken++
+                        subStatusMsg = "${downloaded.displayLabel} cached & active (deletes on exit)"
+                    } else {
+                        subStatusMsg = "No $langCode subtitle found for this title"
+                    }
+                }
+            },
+            onDismiss = {
+                activeRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                isControllerVisible = false
+            }
+        )
+
+        if (showVishaEqualizer) {
+            com.example.ui.screens.player.EqualizerDialog(
+                onDismiss = { showVishaEqualizer = false }
+            )
+        }
+
+        if (showVishaInfoDialog) {
+            AlertDialog(
+                onDismissRequest = { showVishaInfoDialog = false },
+                containerColor = Color(0xFF141820),
+                title = { Text(subject.name, color = Color.White, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Quality: ${viewModel.selectedStream?.quality ?: "Auto"}", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                        Text("Audio: ${viewModel.selectedResource?.name ?: "Original"}", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                        if (!subject.year.isNullOrBlank()) {
+                            Text("Year: ${subject.year}", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                        }
+                        if (subject.description.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(subject.description, color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showVishaInfoDialog = false }) { Text("Close") }
+                }
+            )
+        }
+
+        if (showVishaGestureDialog) {
+            AlertDialog(
+                onDismissRequest = { showVishaGestureDialog = false },
+                containerColor = Color(0xFF141820),
+                title = { Text("Player Gestures", color = Color.White, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("• Swipe Left Up/Down: Screen Brightness", color = Color.White.copy(alpha = 0.88f), fontSize = 13.sp)
+                        Text("• Swipe Right Up/Down: Volume & Boost (0-200%)", color = Color.White.copy(alpha = 0.88f), fontSize = 13.sp)
+                        Text("• Long Press Video: 2X Speed Playback", color = Color.White.copy(alpha = 0.88f), fontSize = 13.sp)
+                        Text("• Double Tap Left / Center / Right: -5s / Play-Pause / +10s", color = Color.White.copy(alpha = 0.88f), fontSize = 13.sp)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showVishaGestureDialog = false }) { Text("Got it") }
+                }
+            )
+        }
     }
-}
 }
 
 @Composable
@@ -6507,17 +6618,17 @@ fun DownloadItemOptionsMenu(
             expanded = menuExpanded,
             onDismissRequest = { menuExpanded = false },
             shape = RoundedCornerShape(12.dp),
-            containerColor = Color(0xFF222226),
+            containerColor = ObsidianCard,
             tonalElevation = 0.dp,
             shadowElevation = 8.dp
         ) {
             DropdownMenuItem(
-                text = { Text("Save", color = Color.White, fontSize = 14.sp) },
+                text = { Text("Save", color = TextPrimary, fontSize = 14.sp) },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Filled.Save,
                         contentDescription = "Save",
-                        tint = Color.White,
+                        tint = TextPrimary,
                         modifier = Modifier.size(18.dp)
                     )
                 },
@@ -6528,12 +6639,12 @@ fun DownloadItemOptionsMenu(
             )
 
             DropdownMenuItem(
-                text = { Text("Share", color = Color.White, fontSize = 14.sp) },
+                text = { Text("Share", color = TextPrimary, fontSize = 14.sp) },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Filled.Share,
                         contentDescription = "Share",
-                        tint = Color.White,
+                        tint = TextPrimary,
                         modifier = Modifier.size(18.dp)
                     )
                 },
@@ -6734,18 +6845,14 @@ fun DownloadScreen(viewModel: MovieViewModel) {
                     } catch (e: Exception) { }
                 }
 
-                val candidateDirs = listOfNotNull(
-                    java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MOVIES), "AnyFilm"),
-                    context.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES)?.let { java.io.File(it, "AnyFilm") },
-                    java.io.File(context.filesDir, "AnyFilm"),
-                    java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MOVIES), "Genga World")
-                )
+                val candidateDirs = com.example.tools.DownloadStorageHelper.candidateVideoDirectories(context)
+                val vidExts = setOf("mp4", "mkv", "webm")
                 val scanned = candidateDirs
                     .filter { it.exists() && it.isDirectory }
                     .flatMap { dir ->
                         dir.walkTopDown()
                             .maxDepth(4)
-                            .filter { it.isFile && it.extension.equals("mp4", ignoreCase = true) }
+                            .filter { it.isFile && it.extension.lowercase() in vidExts }
                             .toList()
                     }
                     .distinctBy { it.absolutePath }
@@ -6968,29 +7075,30 @@ fun DownloadScreen(viewModel: MovieViewModel) {
                             Text("Completed", color = TextSecondary, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp, bottom = 6.dp))
                         }
                         val groupedFiles = downloadedFiles.groupBy { file ->
+                            val parentName = file.parentFile?.name.orEmpty()
+                            val grandParentName = file.parentFile?.parentFile?.name.orEmpty()
                             val name = file.nameWithoutExtension
-                            val match = Regex("(.*?)(_S\\d+E\\d+.*|$)").find(name)
-                            match?.groupValues?.get(1)?.replace("_", " ")?.trim() ?: name
+                            val epMatch = Regex("(?i)(.*?)(?:[\\s._-]+S\\d+\\s*E\\d+.*|$)").find(name)
+                            when {
+                                grandParentName.equals("DMXplay", true) && parentName.isNotBlank() && !parentName.equals("Music", true) -> parentName
+                                else -> epMatch?.groupValues?.get(1)?.replace("_", " ")?.trim()?.ifBlank { name } ?: name.replace("_", " ")
+                            }
                         }
 
                         items(groupedFiles.keys.toList()) { showName ->
                             val filesForShow = groupedFiles[showName] ?: emptyList()
                             val isExpanded = expandedShows.contains(showName)
                             val anyFilmDir = remember {
-                                val base = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MOVIES)
-                                val primary = java.io.File(base, "AnyFilm")
-                                if (primary.exists()) primary else java.io.File(base, "Genga World")
+                                com.example.tools.DownloadStorageHelper.resolveDownloadsBaseDir(context)
                             }
-                            val safeShowPrefix = remember(showName) { showName.replace(Regex("[^a-zA-Z0-9.-]"), "_") }
+                            val safeShowPrefix = remember(showName) { com.example.tools.DownloadStorageHelper.sanitizeFolderName(showName) }
 
                             val posterFile = remember(showName, filesForShow) {
                                 val searchDirs = mutableListOf<java.io.File>()
                                 filesForShow.firstOrNull()?.parentFile?.let { searchDirs.add(it) }
                                 filesForShow.firstOrNull()?.parentFile?.parentFile?.let { searchDirs.add(it) }
-                                searchDirs.add(anyFilmDir)
+                                searchDirs.addAll(com.example.tools.DownloadStorageHelper.candidateVideoDirectories(context))
                                 java.io.File(anyFilmDir, safeShowPrefix).let { if (it.exists()) searchDirs.add(it) }
-                                context.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES)?.let { searchDirs.add(java.io.File(it, "AnyFilm")) }
-                                searchDirs.add(java.io.File(context.filesDir, "AnyFilm"))
 
                                 val extensions = listOf("jpg", "webp", "png", "jpeg")
 
@@ -7202,17 +7310,17 @@ fun DownloadScreen(viewModel: MovieViewModel) {
                                                 expanded = showMenuExpanded,
                                                 onDismissRequest = { showMenuExpanded = false },
                                                 shape = RoundedCornerShape(12.dp),
-                                                containerColor = Color(0xFF222226),
+                                                containerColor = ObsidianCard,
                                                 tonalElevation = 0.dp,
                                                 shadowElevation = 8.dp
                                             ) {
                                                 DropdownMenuItem(
-                                                    text = { Text("Save All (${filesForShow.size})", color = Color.White, fontSize = 14.sp) },
+                                                    text = { Text("Save All (${filesForShow.size})", color = TextPrimary, fontSize = 14.sp) },
                                                     leadingIcon = {
                                                         Icon(
                                                             imageVector = Icons.Filled.Save,
                                                             contentDescription = "Save All",
-                                                            tint = Color.White,
+                                                            tint = TextPrimary,
                                                             modifier = Modifier.size(18.dp)
                                                         )
                                                     },
@@ -7392,17 +7500,17 @@ fun DownloadScreen(viewModel: MovieViewModel) {
                         if (appIcon != null) {
                             AsyncImage(
                                 model = appIcon,
-                                contentDescription = "AnyFilm",
+                                contentDescription = "DMXplay+",
                                 modifier = Modifier
                                     .size(46.dp)
-                                    .clip(RoundedCornerShape(10.dp)),
+                                    .clip(RoundedCornerShape(14.dp)),
                                 contentScale = ContentScale.Crop
                             )
                         } else {
                             Box(
                                 modifier = Modifier
                                     .size(46.dp)
-                                    .background(CinematicRed.copy(alpha = 0.2f), RoundedCornerShape(10.dp)),
+                                    .background(CinematicRed.copy(alpha = 0.2f), RoundedCornerShape(14.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(Icons.Filled.PlayArrow, contentDescription = "Play", tint = CinematicRed, modifier = Modifier.size(28.dp))
@@ -7412,7 +7520,7 @@ fun DownloadScreen(viewModel: MovieViewModel) {
                         Column(modifier = Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = "AnyFilm Player",
+                                    text = "DMXplay+ Player",
                                     color = TextPrimary,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold
@@ -7704,12 +7812,17 @@ fun detectSubtitleLanguage(
 fun OfflinePlayerScreen(
     fileToPlay: java.io.File,
     viewModel: com.example.ui.viewmodel.MovieViewModel? = null,
+    uriOverride: String? = null,
+    titleOverride: String? = null,
     onDismiss: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var activeFileToPlay by remember(fileToPlay) { mutableStateOf(fileToPlay) }
+    var activeUriOverride by remember(fileToPlay, uriOverride) { mutableStateOf(uriOverride) }
+    var activeTitleOverride by remember(fileToPlay, titleOverride) { mutableStateOf(titleOverride) }
 
-    val nextOfflineEpisodeFile = remember(activeFileToPlay) {
+    val nextOfflineEpisodeFile = remember(activeFileToPlay, activeUriOverride) {
+        if (!activeUriOverride.isNullOrBlank()) return@remember null
         val parent = activeFileToPlay.parentFile
         val videoFiles = parent?.listFiles { f ->
             f.isFile && (f.extension.equals("mp4", ignoreCase = true) || f.extension.equals("mkv", ignoreCase = true))
@@ -7720,12 +7833,14 @@ fun OfflinePlayerScreen(
         } else null
     }
 
-    val epMatch = Regex("_S(\\d+)E(\\d+)").find(activeFileToPlay.nameWithoutExtension)
-    val displayTitle = if (epMatch != null) {
-        val showPrefix = activeFileToPlay.nameWithoutExtension.substringBefore("_S").replace("_", " ")
-        "$showPrefix - S${epMatch.groupValues[1]} E${epMatch.groupValues[2]}"
-    } else {
-        activeFileToPlay.nameWithoutExtension.replace("_", " ")
+    val epMatch = Regex("(?i)[\\s._-]S(\\d+)\\s*E(\\d+)").find(activeFileToPlay.nameWithoutExtension)
+    val displayTitle = when {
+        !activeTitleOverride.isNullOrBlank() -> activeTitleOverride!!
+        epMatch != null -> {
+            val showPrefix = activeFileToPlay.nameWithoutExtension.substring(0, epMatch.range.first).replace("_", " ").trim()
+            "$showPrefix - S${epMatch.groupValues[1]} E${epMatch.groupValues[2]}"
+        }
+        else -> activeFileToPlay.nameWithoutExtension.replace("_", " ")
     }
 
     // Discover local subtitle files in this episode's folder
@@ -7818,9 +7933,33 @@ fun OfflinePlayerScreen(
 
     var selectedOfflineSub by remember { mutableStateOf<Pair<java.io.File, String>?>(null) }
     var selectedOfflineSpeed by remember { mutableStateOf(1.0f) }
-    var activeOfflineSheet by remember { mutableStateOf<String?>(null) } // "player_settings", "subtitle", "speed"
+    var activeOfflineSheet by remember { mutableStateOf<String?>(null) } // "speed"
+    var activeOfflineRightDrawer by remember { mutableStateOf(com.example.ui.screens.player.VishaRightDrawer.NONE) }
+    var showOfflineEqualizer by remember { mutableStateOf(false) }
+    var showOfflineInfoDialog by remember { mutableStateOf(false) }
+    var showOfflineGestureDialog by remember { mutableStateOf(false) }
+    var showOfflineDeleteDialog by remember { mutableStateOf(false) }
+    var isOfflineMuted by remember { mutableStateOf(false) }
+    var isOfflineAudioOnly by remember { mutableStateOf(false) }
+    var offlineSleepTimerMinutes by remember { mutableStateOf(0) }
+    var offlineSleepRemainingMs by remember { mutableStateOf(0L) }
+    var offlineLoopMode by remember { mutableStateOf(com.example.ui.screens.player.VishaLoopMode.REPEAT_ALL) }
+    val offlineCoroutineScope = rememberCoroutineScope()
+
+    val offlineSubSessionId = remember(activeFileToPlay, activeUriOverride) {
+        "offline_${System.currentTimeMillis()}"
+    }
+    var cachedOfflineSubTracks by remember(offlineSubSessionId) {
+        mutableStateOf<List<com.example.tools.CachedSubtitleTrack>>(emptyList())
+    }
+    var selectedOfflineCachedSubPath by remember(offlineSubSessionId) { mutableStateOf<String?>(null) }
+    var isDownloadingOfflineSub by remember { mutableStateOf(false) }
+    var offlineSubStatusMsg by remember { mutableStateOf<String?>(null) }
+    var offlineSubReloadToken by remember { mutableStateOf(0) }
+    var pendingReloadPositionMs by remember { mutableStateOf<Long?>(null) }
 
     var isOfflineControllerVisible by remember { mutableStateOf(true) }
+    var offlineHudInteractionToken by remember { mutableStateOf(0L) }
     var isOfflinePlaying by remember { mutableStateOf(true) }
     var currentOfflineProgressMs by remember { mutableStateOf(0L) }
     var offlineDurationMs by remember { mutableStateOf(0L) }
@@ -7837,6 +7976,36 @@ fun OfflinePlayerScreen(
             if (p.exists() && p.length() > 0) return@remember p
         }
         null
+    }
+
+    var forYouLocalVideos by remember { mutableStateOf<List<com.example.player.LocalVideoItem>>(emptyList()) }
+    val localVideoThumbBitmaps = remember { androidx.compose.runtime.mutableStateMapOf<String, android.graphics.Bitmap>() }
+
+    LaunchedEffect(Unit) {
+        val scanned = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { com.example.player.DeviceMediaRepository(context).scanVideos().take(12) }.getOrDefault(emptyList())
+        }
+        forYouLocalVideos = scanned
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            scanned.forEach { vid ->
+                if (!localVideoThumbBitmaps.containsKey(vid.uri)) {
+                    val bmp = runCatching {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && vid.uri.startsWith("content://")) {
+                            context.contentResolver.loadThumbnail(android.net.Uri.parse(vid.uri), android.util.Size(240, 135), null)
+                        } else if (vid.path.isNotBlank() && java.io.File(vid.path).exists()) {
+                            val mmr = android.media.MediaMetadataRetriever()
+                            mmr.setDataSource(vid.path)
+                            val frame = mmr.getFrameAtTime(2_000_000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            mmr.release()
+                            frame
+                        } else null
+                    }.getOrNull()
+                    if (bmp != null) {
+                        localVideoThumbBitmaps[vid.uri] = bmp
+                    }
+                }
+            }
+        }
     }
 
     // Double-Tap Gesture Indicator States
@@ -7875,9 +8044,12 @@ fun OfflinePlayerScreen(
     val isOfflineInPip = offlineActivity?.isInPictureInPictureMode ?: false
 
     BackHandler {
-        if (activeOfflineSheet != null) {
+        if (activeOfflineRightDrawer != com.example.ui.screens.player.VishaRightDrawer.NONE) {
+            activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+        } else if (activeOfflineSheet != null) {
             activeOfflineSheet = null
         } else {
+            com.example.tools.SubtitleCacheManager.clearSessionSubtitles(context, offlineSubSessionId)
             offlineActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             offlineActivity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
             onDismiss()
@@ -7885,37 +8057,92 @@ fun OfflinePlayerScreen(
     }
 
     val offlinePrefs = remember(context) { context.getSharedPreferences("offline_playback_prefs", android.content.Context.MODE_PRIVATE) }
-    val progressKey = remember(activeFileToPlay) { "resume_pos_${activeFileToPlay.absolutePath}" }
-    val savedPositionMs = remember(activeFileToPlay) { offlinePrefs.getLong(progressKey, 0L) }
-    var hasRestoredSavedPosition by remember(activeFileToPlay) { mutableStateOf(false) }
+    val progressKey = remember(activeFileToPlay, activeUriOverride) { "resume_pos_${activeUriOverride ?: activeFileToPlay.absolutePath}" }
+    val savedPositionMs = remember(activeFileToPlay, activeUriOverride) { offlinePrefs.getLong(progressKey, 0L) }
+    var hasRestoredSavedPosition by remember(activeFileToPlay, activeUriOverride) { mutableStateOf(false) }
 
-    val exoPlayer = remember(activeFileToPlay) {
+    val exoPlayer = remember(activeFileToPlay, activeUriOverride, offlineSubReloadToken) {
+        val playbackUri = if (!activeUriOverride.isNullOrBlank()) {
+            android.net.Uri.parse(activeUriOverride)
+        } else {
+            android.net.Uri.fromFile(activeFileToPlay)
+        }
         val mediaItemBuilder = androidx.media3.common.MediaItem.Builder()
-            .setUri(android.net.Uri.fromFile(activeFileToPlay))
+            .setUri(playbackUri)
 
-        if (localSubtitles.isNotEmpty()) {
-            val subConfigs = localSubtitles.map { (subFile, display) ->
-                val mimeType = if (subFile.extension.equals("vtt", ignoreCase = true)) {
-                    androidx.media3.common.MimeTypes.TEXT_VTT
-                } else {
-                    androidx.media3.common.MimeTypes.APPLICATION_SUBRIP
-                }
+        val allSubConfigs = mutableListOf<androidx.media3.common.MediaItem.SubtitleConfiguration>()
+        localSubtitles.forEach { (subFile, display) ->
+            val mimeType = if (subFile.extension.equals("vtt", ignoreCase = true)) {
+                androidx.media3.common.MimeTypes.TEXT_VTT
+            } else {
+                androidx.media3.common.MimeTypes.APPLICATION_SUBRIP
+            }
+            allSubConfigs.add(
                 androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(android.net.Uri.fromFile(subFile))
                     .setMimeType(mimeType)
                     .setLanguage(display)
                     .setLabel(display)
                     .build()
+            )
+        }
+        cachedOfflineSubTracks.forEach { tr ->
+            if (tr.file.exists() && tr.file.length() > 0L) {
+                val mimeType = if (tr.format.equals("vtt", ignoreCase = true)) {
+                    androidx.media3.common.MimeTypes.TEXT_VTT
+                } else {
+                    androidx.media3.common.MimeTypes.APPLICATION_SUBRIP
+                }
+                allSubConfigs.add(
+                    androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(android.net.Uri.fromFile(tr.file))
+                        .setMimeType(mimeType)
+                        .setLanguage(tr.languageCode)
+                        .setLabel(tr.displayLabel)
+                        .build()
+                )
             }
-            mediaItemBuilder.setSubtitleConfigurations(subConfigs)
+        }
+        if (allSubConfigs.isNotEmpty()) {
+            mediaItemBuilder.setSubtitleConfigurations(allSubConfigs)
         }
 
+        val initialSeek = pendingReloadPositionMs ?: savedPositionMs
+        pendingReloadPositionMs = null
         androidx.media3.exoplayer.ExoPlayer.Builder(context).build().apply {
             setMediaItem(mediaItemBuilder.build())
             prepare()
-            if (savedPositionMs > 5000L) {
-                seekTo(savedPositionMs)
+            if (initialSeek > 3000L) {
+                seekTo(initialSeek)
             }
-            playWhenReady = true
+            playWhenReady = isOfflinePlaying
+        }
+    }
+
+    LaunchedEffect(offlineLoopMode) {
+        exoPlayer.repeatMode = when (offlineLoopMode) {
+            com.example.ui.screens.player.VishaLoopMode.REPEAT_ALL -> androidx.media3.common.Player.REPEAT_MODE_ALL
+            com.example.ui.screens.player.VishaLoopMode.REPEAT_ONE -> androidx.media3.common.Player.REPEAT_MODE_ONE
+            else -> androidx.media3.common.Player.REPEAT_MODE_OFF
+        }
+        exoPlayer.shuffleModeEnabled = (offlineLoopMode == com.example.ui.screens.player.VishaLoopMode.SHUFFLE)
+    }
+
+    LaunchedEffect(isOfflineMuted) {
+        exoPlayer.volume = if (isOfflineMuted) 0f else 1f
+    }
+
+    LaunchedEffect(offlineSleepTimerMinutes) {
+        if (offlineSleepTimerMinutes <= 0) {
+            offlineSleepRemainingMs = 0L
+        } else {
+            offlineSleepRemainingMs = offlineSleepTimerMinutes * 60_000L
+            while (offlineSleepRemainingMs > 0L) {
+                delay(1000L)
+                offlineSleepRemainingMs = (offlineSleepRemainingMs - 1000L).coerceAtLeast(0L)
+            }
+            exoPlayer.pause()
+            isOfflinePlaying = false
+            offlineSleepTimerMinutes = 0
+            Toast.makeText(context, "Sleep timer ended • Playback paused", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -7936,55 +8163,95 @@ fun OfflinePlayerScreen(
         }
     }
 
-    // Default subtitles: automatically enable English or first available subtitle if present
-    LaunchedEffect(exoPlayer, localSubtitles) {
-        if (localSubtitles.isNotEmpty()) {
-            val defaultSub = localSubtitles.find { it.second.contains("eng", ignoreCase = true) } ?: localSubtitles.firstOrNull()
-            if (defaultSub != null) {
-                selectedOfflineSub = defaultSub
+    // Default / selected subtitles sync (local + cached OpenSubtitles)
+    LaunchedEffect(exoPlayer, localSubtitles, selectedOfflineSub, selectedOfflineCachedSubPath) {
+        val activeCached = cachedOfflineSubTracks.firstOrNull { it.file.absolutePath == selectedOfflineCachedSubPath }
+        when {
+            activeCached != null -> {
                 val paramsBuilder = exoPlayer.trackSelectionParameters
                     .buildUpon()
+                    .clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_TEXT)
                     .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
-                    .setPreferredTextLanguage(defaultSub.second)
-
+                    .setPreferredTextLanguage(activeCached.languageCode)
                 val textTracks = exoPlayer.currentTracks.groups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
                 for (group in textTracks) {
                     for (i in 0 until group.length) {
                         val format = group.getTrackFormat(i)
-                        if (format.label == defaultSub.second || format.language == defaultSub.second || format.id == defaultSub.second) {
+                        if (format.label == activeCached.displayLabel || format.language == activeCached.languageCode) {
                             paramsBuilder.setOverrideForType(androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, i))
                             break
                         }
                     }
                 }
                 exoPlayer.trackSelectionParameters = paramsBuilder.build()
-            } else {
+            }
+            selectedOfflineSub != null -> {
+                val sub = selectedOfflineSub!!
+                val paramsBuilder = exoPlayer.trackSelectionParameters
+                    .buildUpon()
+                    .clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+                    .setPreferredTextLanguage(sub.second)
+                val textTracks = exoPlayer.currentTracks.groups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
+                for (group in textTracks) {
+                    for (i in 0 until group.length) {
+                        val format = group.getTrackFormat(i)
+                        if (format.label == sub.second || format.language == sub.second || format.id == sub.second) {
+                            paramsBuilder.setOverrideForType(androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, i))
+                            break
+                        }
+                    }
+                }
+                exoPlayer.trackSelectionParameters = paramsBuilder.build()
+            }
+            localSubtitles.isNotEmpty() && selectedOfflineSub == null && selectedOfflineCachedSubPath == null -> {
+                val defaultSub = localSubtitles.find { it.second.contains("eng", ignoreCase = true) } ?: localSubtitles.firstOrNull()
+                if (defaultSub != null) {
+                    selectedOfflineSub = defaultSub
+                } else {
+                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
+                        .build()
+                }
+            }
+            else -> {
                 exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                     .buildUpon()
                     .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
                     .build()
             }
-        } else {
-            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                .buildUpon()
-                .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
-                .build()
         }
     }
 
-    DisposableEffect(fileToPlay) {
-        offlineActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    DisposableEffect(Unit) {
+        val orientationPref = com.example.data.preferences.PreferencesManager(context).playbackOrientation
+        offlineActivity?.requestedOrientation = if (orientationPref == com.example.data.preferences.PreferencesManager.ORIENTATION_SYSTEM) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
         offlineActivity?.window?.decorView?.systemUiVisibility = (
             android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
             or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
             or android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         )
+        onDispose {
+            com.example.tools.SubtitleCacheManager.clearSessionSubtitles(context, offlineSubSessionId)
+            offlineActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            offlineActivity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
+        }
+    }
+
+    DisposableEffect(exoPlayer, offlineSubSessionId) {
         val listener = object : androidx.media3.common.Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 isOfflineBuffering = (state == androidx.media3.common.Player.STATE_BUFFERING)
                 if (state == androidx.media3.common.Player.STATE_READY) {
                     val dur = exoPlayer.duration
                     if (dur > 0) offlineDurationMs = dur
+                } else if (state == androidx.media3.common.Player.STATE_ENDED) {
+                    com.example.tools.SubtitleCacheManager.clearSessionSubtitles(context, offlineSubSessionId)
                 }
             }
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
@@ -8003,21 +8270,23 @@ fun OfflinePlayerScreen(
                 if (totalDur > 0 && lastPos > 5000L && lastPos < (totalDur - 10000L)) {
                     offlinePrefs.edit().putLong(progressKey, lastPos).apply()
                 } else if (totalDur > 0 && lastPos >= (totalDur - 10000L)) {
-                    // Cleared if completed/nearly finished
                     offlinePrefs.edit().remove(progressKey).apply()
                 }
             } catch (_: Exception) {}
             exoPlayer.removeListener(listener)
             exoPlayer.release()
-            offlineActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            offlineActivity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
         }
     }
 
-    // Keep orientation strictly locked to horizontal landscape & keep system bars hidden
+    // Keep orientation aligned with user setting & keep system bars hidden
     LaunchedEffect(Unit) {
         if (offlineActivity != null) {
-            offlineActivity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            val orientationPref = com.example.data.preferences.PreferencesManager(context).playbackOrientation
+            offlineActivity.requestedOrientation = if (orientationPref == com.example.data.preferences.PreferencesManager.ORIENTATION_SYSTEM) {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            } else {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
             offlineActivity.window.decorView.systemUiVisibility = (
                 android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
                 or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
@@ -8049,10 +8318,10 @@ fun OfflinePlayerScreen(
         }
     }
 
-    // Auto-hide controller
-    LaunchedEffect(isOfflineControllerVisible, isOfflinePlaying, isOfflineSeeking) {
-        if (isOfflineControllerVisible && isOfflinePlaying && !isOfflineSeeking) {
-            delay(4000)
+    // Auto-hide controller after 2s of inactivity only while playing
+    LaunchedEffect(isOfflineControllerVisible, isOfflinePlaying, isOfflineSeeking, activeOfflineRightDrawer, offlineHudInteractionToken) {
+        if (isOfflineControllerVisible && isOfflinePlaying && !isOfflineSeeking && activeOfflineRightDrawer == com.example.ui.screens.player.VishaRightDrawer.NONE) {
+            delay(2000L)
             isOfflineControllerVisible = false
         }
     }
@@ -8090,10 +8359,45 @@ fun OfflinePlayerScreen(
                     player = exoPlayer
                 }
             },
+            update = { view ->
+                offlinePlayerViewRef = view
+                view.resizeMode = offlineResizeMode
+                if (view.player != exoPlayer) {
+                    view.player = exoPlayer
+                }
+            },
             modifier = Modifier.fillMaxSize()
         )
 
-        if (isOfflineNightMode) {
+        if (isOfflineAudioOnly) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF090C12)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = Icons.Filled.Headphones,
+                        contentDescription = "Audio Only Mode",
+                        tint = com.example.ui.theme.OneUiBlue,
+                        modifier = Modifier.size(48.dp)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Audio-Only Mode",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Tap headphones icon to restore video",
+                        color = Color.White.copy(alpha = 0.65f),
+                        fontSize = 11.5.sp
+                    )
+                }
+            }
+        } else if (isOfflineNightMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -8239,7 +8543,13 @@ fun OfflinePlayerScreen(
                 .pointerInput(isOfflineScreenLocked) {
                     detectTapGestures(
                         onTap = {
-                            isOfflineControllerVisible = !isOfflineControllerVisible
+                            if (activeOfflineRightDrawer != com.example.ui.screens.player.VishaRightDrawer.NONE || isOfflineControllerVisible) {
+                                activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                                isOfflineControllerVisible = false
+                            } else {
+                                isOfflineControllerVisible = true
+                                offlineHudInteractionToken = System.currentTimeMillis()
+                            }
                         },
                         onDoubleTap = if (isOfflineScreenLocked) null else { tapOffset: androidx.compose.ui.geometry.Offset ->
                             val width = size.width.toFloat()
@@ -8441,104 +8751,37 @@ fun OfflinePlayerScreen(
                     }
                 }
             } else {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    // Top Bar: Back, Title, Night Mode, Screen Lock, HW Decoder, Settings
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.TopStart)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(Color.Black.copy(alpha = 0.8f), Color.Transparent)
-                                )
-                            )
-                            .statusBarsPadding()
-                            .clickable(enabled = false) {}
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f, fill = false)
-                        ) {
-                            IconButton(onClick = {
-                                offlineActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                offlineActivity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
-                                onDismiss()
-                            }) {
-                                Icon(Icons.Filled.ArrowBack, contentDescription = "Close Player", tint = Color.White)
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = displayTitle,
-                                color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            // Night Mode Eye Protection Filter
-                            IconButton(onClick = { isOfflineNightMode = !isOfflineNightMode }) {
-                                Icon(
-                                    imageVector = if (isOfflineNightMode) Icons.Filled.Brightness2 else Icons.Outlined.Brightness2,
-                                    contentDescription = "Night Mode",
-                                    tint = if (isOfflineNightMode) Color(0xFFFBBF24) else Color.White,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-
-                            // Lock Screen Controls
-                            IconButton(onClick = { isOfflineScreenLocked = true }) {
-                                Icon(
-                                    imageVector = Icons.Filled.LockOpen,
-                                    contentDescription = "Lock Screen",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-
-                            // Hardware / Software Decoder Mode Toggle
-                            Box(
-                                modifier = Modifier
-                                    .padding(horizontal = 6.dp)
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(Color.White.copy(alpha = 0.15f))
-                                    .clickable { isOfflineHardwareDecoder = !isOfflineHardwareDecoder }
-                                    .padding(horizontal = 6.dp, vertical = 3.dp)
-                            ) {
-                                Text(
-                                    text = if (isOfflineHardwareDecoder) "HW" else "SW",
-                                    color = Color.White,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-
-                    // Center Buffering Spinner
-                    if (isOfflineBuffering) {
-                        CircularProgressIndicator(
-                            color = CinematicRed,
-                            modifier = Modifier.align(Alignment.Center).size(48.dp)
+                val fitText = when (offlineResizeMode) {
+                    androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom"
+                    androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Stretch"
+                    else -> "Fit"
+                }
+                val activeThumbKey = activeUriOverride ?: android.net.Uri.fromFile(activeFileToPlay).toString()
+                val forYouThumbs = remember(forYouLocalVideos, localVideoThumbBitmaps.size, activeThumbKey, offlinePosterFile) {
+                    forYouLocalVideos.map { vid ->
+                        com.example.ui.screens.player.VishaThumbItem(
+                            id = vid.uri,
+                            title = vid.title,
+                            thumbnailModel = localVideoThumbBitmaps[vid.uri] ?: offlinePosterFile,
+                            isSelected = vid.uri == activeThumbKey || (vid.path.isNotBlank() && vid.path == activeFileToPlay.absolutePath)
                         )
                     }
+                }
 
-                    // Floating "Next Episode" Button in the last 5 minutes (300,000ms) for downloaded videos
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // Floating "Next Episode" pill in the last 5 minutes for downloaded series
                     val offlineRemainingMs = offlineDurationMs - currentOfflineProgressMs
                     if (nextOfflineEpisodeFile != null && offlineDurationMs > 0 && offlineRemainingMs in 1L..300_000L) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
-                                .padding(end = 24.dp, bottom = 96.dp)
+                                .padding(end = 24.dp, bottom = 128.dp)
                                 .clip(RoundedCornerShape(24.dp))
                                 .background(Color.Black.copy(alpha = 0.85f))
                                 .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(24.dp))
                                 .clickable {
+                                    activeUriOverride = null
+                                    activeTitleOverride = null
                                     activeFileToPlay = nextOfflineEpisodeFile
                                 }
                                 .padding(horizontal = 18.dp, vertical = 10.dp)
@@ -8554,185 +8797,360 @@ fun OfflinePlayerScreen(
                                 Icon(
                                     imageVector = Icons.Filled.SkipNext,
                                     contentDescription = "Next Episode",
-                                    tint = CinematicRed,
+                                    tint = com.example.ui.theme.OneUiBlue,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
                     }
 
-                    // Bottom Controls: Floating Seek Preview + Timeline + Quick Actions Row
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.BottomStart)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f))
-                                )
+                    com.example.ui.screens.player.VishaPlayerHud(
+                        title = displayTitle,
+                        subtitleInfo = activeFileToPlay.parentFile?.name?.takeIf { activeUriOverride.isNullOrBlank() },
+                        isPlaying = isOfflinePlaying,
+                        isBuffering = isOfflineBuffering,
+                        isFullscreen = isOfflineFullscreen,
+                        isMuted = isOfflineMuted,
+                        isAudioOnly = isOfflineAudioOnly,
+                        currentSpeed = selectedOfflineSpeed,
+                        resizeLabel = fitText,
+                        currentPositionMs = currentOfflineProgressMs,
+                        durationMs = offlineDurationMs,
+                        isSeeking = isOfflineSeeking,
+                        seekPositionMs = offlineSeekPositionMs,
+                        forYouThumbs = forYouThumbs,
+                        showCastButton = false,
+                        showRotateButton = true,
+                        showEpisodesButton = false,
+                        seekPreviewContent = {
+                            SeekPreviewPopup(
+                                seekMs = offlineSeekPositionMs,
+                                fraction = offlineSeekFraction,
+                                previewSource = activeFileToPlay
                             )
-                            .navigationBarsPadding()
-                            .clickable(enabled = false) {}
-                    ) {
-                        // Floating Seek Preview Popup
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = isOfflineSeeking,
-                            enter = fadeIn(tween(120)) + scaleIn(tween(120)),
-                            exit = fadeOut(tween(120))
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp),
-                                verticalAlignment = Alignment.Bottom
-                            ) {
-                                Spacer(modifier = Modifier.size(32.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(horizontal = 8.dp)
-                                ) {
-                                    SeekPreviewPopup(
-                                        seekMs = offlineSeekPositionMs,
-                                        fraction = offlineSeekFraction,
-                                        previewSource = fileToPlay
+                        },
+                        onBackClick = {
+                            com.example.tools.SubtitleCacheManager.clearSessionSubtitles(context, offlineSubSessionId)
+                            offlineActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            offlineActivity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
+                            onDismiss()
+                        },
+                        onOpenCcDrawer = {
+                            isOfflineControllerVisible = true
+                            activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.SUBTITLE
+                        },
+                        onOpenToolsDrawer = {
+                            isOfflineControllerVisible = true
+                            activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.TOOLS
+                        },
+                        onRewind10 = {
+                            val target = (exoPlayer.currentPosition - 10000L).coerceAtLeast(0L)
+                            exoPlayer.seekTo(target)
+                            currentOfflineProgressMs = target
+                        },
+                        onTogglePlayPause = {
+                            if (exoPlayer.isPlaying) {
+                                exoPlayer.pause()
+                                isOfflinePlaying = false
+                            } else {
+                                exoPlayer.play()
+                                isOfflinePlaying = true
+                            }
+                        },
+                        onForward10 = {
+                            val dur = exoPlayer.duration.coerceAtLeast(0L)
+                            val target = if (dur > 0L) (exoPlayer.currentPosition + 10000L).coerceAtMost(dur) else exoPlayer.currentPosition + 10000L
+                            exoPlayer.seekTo(target)
+                            currentOfflineProgressMs = target
+                        },
+                        onSeek = { offlineSeekPositionMs = it },
+                        onSeekFinished = { targetMs ->
+                            lastOfflineSeekFinishedTime = System.currentTimeMillis()
+                            currentOfflineProgressMs = targetMs
+                            exoPlayer.seekTo(targetMs)
+                        },
+                        onSeekingChanged = { seeking, ms, frac ->
+                            isOfflineSeeking = seeking
+                            if (seeking) isOfflineControllerVisible = true
+                            offlineSeekPositionMs = ms
+                            offlineSeekFraction = frac
+                        },
+                        onLockClick = { isOfflineScreenLocked = true },
+                        onToggleMute = { isOfflineMuted = !isOfflineMuted },
+                        onRotateClick = {
+                            if (isOfflineFullscreen) {
+                                offlineActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                offlineActivity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
+                            } else {
+                                offlineActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                                offlineActivity?.window?.decorView?.systemUiVisibility = (
+                                    android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                                        or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                        or android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                                     )
-                                }
-                                Spacer(modifier = Modifier.width(120.dp))
                             }
-                        }
-
-                        // Play/Pause + Time Progress Row (Matching main PlayerScreen)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            IconButton(
-                                onClick = {
-                                    if (exoPlayer.isPlaying) {
-                                        exoPlayer.pause()
-                                        isOfflinePlaying = false
-                                    } else {
-                                        exoPlayer.play()
-                                        isOfflinePlaying = true
-                                    }
-                                },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (isOfflinePlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                    contentDescription = "Play/Pause",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(26.dp)
+                        },
+                        onCycleAspect = {
+                            offlineResizeMode = when (offlineResizeMode) {
+                                androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                else -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            }
+                            offlinePlayerViewRef?.resizeMode = offlineResizeMode
+                        },
+                        onCycleSpeed = {
+                            val next = when (selectedOfflineSpeed) {
+                                1.0f -> 1.25f
+                                1.25f -> 1.5f
+                                1.5f -> 2.0f
+                                2.0f -> 0.5f
+                                0.5f -> 0.75f
+                                else -> 1.0f
+                            }
+                            selectedOfflineSpeed = next
+                            exoPlayer.setPlaybackSpeed(next)
+                        },
+                        onToggleAudioOnly = { isOfflineAudioOnly = !isOfflineAudioOnly },
+                        onPipClick = {
+                            if (offlineActivity != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                offlineActivity.enterPictureInPictureMode(
+                                    android.app.PictureInPictureParams.Builder().build()
                                 )
                             }
-
-                            Spacer(modifier = Modifier.width(8.dp))
-
-                            Text(
-                                text = formatTime(if (isOfflineSeeking) offlineSeekPositionMs else currentOfflineProgressMs),
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-
-                            VideoProgressBar(
-                                currentPositionMs = if (isOfflineSeeking) offlineSeekPositionMs else currentOfflineProgressMs,
-                                durationMs = offlineDurationMs,
-                                onSeek = { offlineSeekPositionMs = it },
-                                onSeekFinished = { targetMs ->
-                                    lastOfflineSeekFinishedTime = System.currentTimeMillis()
-                                    currentOfflineProgressMs = targetMs
-                                    exoPlayer.seekTo(targetMs)
-                                },
-                                onSeekingChanged = { seeking, ms, frac ->
-                                    isOfflineSeeking = seeking
-                                    if (seeking) {
-                                        isOfflineControllerVisible = true
-                                    }
-                                    offlineSeekPositionMs = ms
-                                    offlineSeekFraction = frac
-                                },
-                                enabled = true,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 12.dp)
-                            )
-
-                            Text(
-                                text = formatTime(offlineDurationMs),
-                                color = Color.White.copy(alpha = 0.8f),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-
-                        // Fullscreen Quick Actions Row (Subtitle, Speed, Aspect Ratio, PIP)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceEvenly
-                        ) {
-                            // 1. Subtitle
-                            val subLabel = selectedOfflineSub?.second?.take(8) ?: "Off"
-                            FullscreenQuickActionButton(
-                                icon = Icons.Filled.Subtitles,
-                                label = subLabel,
-                                onClick = { activeOfflineSheet = "subtitle" }
-                            )
-
-                            // 2. Playback Speed
-                            val currentSpeed = exoPlayer.playbackParameters.speed
-                            val speedLabel = if (currentSpeed == 1.0f) "1.0x" else "${currentSpeed}x"
-                            FullscreenQuickActionButton(
-                                icon = Icons.Filled.Speed,
-                                label = speedLabel,
-                                onClick = { activeOfflineSheet = "speed" }
-                            )
-
-                            // 3. Aspect Ratio / Fit / Zoom / Stretch
-                            val fitText = when (offlineResizeMode) {
-                                androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom"
-                                androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Stretch"
-                                else -> "Fit"
+                        },
+                        onSelectThumbItem = { thumb ->
+                            val target = forYouLocalVideos.firstOrNull { it.uri == thumb.id }
+                            if (target != null) {
+                                com.example.tools.SubtitleCacheManager.clearSessionSubtitles(context, offlineSubSessionId)
+                                val localFile = if (target.path.isNotBlank()) java.io.File(target.path) else null
+                                if (localFile != null && localFile.exists()) {
+                                    activeUriOverride = null
+                                    activeTitleOverride = target.title
+                                    activeFileToPlay = localFile
+                                } else {
+                                    activeUriOverride = target.uri
+                                    activeTitleOverride = target.title
+                                }
                             }
-                            FullscreenQuickActionButton(
-                                icon = Icons.Filled.AspectRatio,
-                                label = fitText,
-                                onClick = {
-                                    offlineResizeMode = when (offlineResizeMode) {
-                                        androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                        androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL
-                                        else -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                    }
-                                    offlinePlayerViewRef?.resizeMode = offlineResizeMode
-                                }
-                            )
-
-                            // 4. Picture-In-Picture Mode
-                            FullscreenQuickActionButton(
-                                icon = Icons.Filled.PictureInPictureAlt,
-                                label = "PIP",
-                                onClick = {
-                                    if (offlineActivity != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                                        offlineActivity.enterPictureInPictureMode(
-                                            android.app.PictureInPictureParams.Builder().build()
-                                        )
-                                    }
-                                }
-                            )
+                        },
+                        onInteraction = {
+                            offlineHudInteractionToken = System.currentTimeMillis()
                         }
-                    }
+                    )
                 }
             }
         }
 
-        // Offline Playback Settings Sheet (Subtitles & Playback Speed only)
-        if (activeOfflineSheet != null) {
+        // Visha Tools Side Drawer (⋮ Menu)
+        val canDeleteLocalFile = activeUriOverride.isNullOrBlank() && activeFileToPlay.exists() && activeFileToPlay.canWrite()
+        com.example.ui.screens.player.VishaToolsSideDrawer(
+            visible = activeOfflineRightDrawer == com.example.ui.screens.player.VishaRightDrawer.TOOLS && !isOfflineInPip,
+            isFullscreen = isOfflineFullscreen,
+            sleepTimerMinutes = offlineSleepTimerMinutes,
+            sleepRemainingMs = offlineSleepRemainingMs,
+            loopMode = offlineLoopMode,
+            isEqActive = com.example.player.AudioPlayerManager.eqEnabled,
+            isFavourite = false,
+            showDeleteAction = canDeleteLocalFile,
+            onSelectTimerMinutes = { mins -> offlineSleepTimerMinutes = mins },
+            onSelectLoopMode = { mode -> offlineLoopMode = mode },
+            onAudioTrackClick = {
+                activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                Toast.makeText(context, "Default device audio track active", Toast.LENGTH_SHORT).show()
+            },
+            onEqualizerClick = {
+                activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                showOfflineEqualizer = true
+            },
+            onFavouriteClick = {
+                Toast.makeText(context, "Local video bookmarked for quick access", Toast.LENGTH_SHORT).show()
+            },
+            onShareClick = {
+                activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_TEXT, displayTitle)
+                }
+                context.startActivity(android.content.Intent.createChooser(shareIntent, "Share Video"))
+            },
+            onInfoClick = {
+                activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                showOfflineInfoDialog = true
+            },
+            onGestureClick = {
+                activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                showOfflineGestureDialog = true
+            },
+            onSecondaryActionClick = {
+                activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                activeOfflineSheet = "speed"
+            },
+            secondaryActionLabel = "${selectedOfflineSpeed}x Speed",
+            secondaryActionIcon = Icons.Outlined.Speed,
+            onDeleteOrDismissClick = {
+                activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                if (canDeleteLocalFile) {
+                    showOfflineDeleteDialog = true
+                } else {
+                    Toast.makeText(context, "DMXplay+ Video Player", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismiss = {
+                activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                isOfflineControllerVisible = false
+            }
+        )
+
+        // Visha Subtitle Side Drawer (`CC`) with Local + Ephemeral Cached OpenSubtitles Download
+        val offlineSubOptions = remember(localSubtitles, cachedOfflineSubTracks, selectedOfflineSub, selectedOfflineCachedSubPath) {
+            val diskOpts = localSubtitles.map { (f, label) ->
+                com.example.ui.screens.player.VishaSubtitleOption(
+                    id = "disk_${f.absolutePath}",
+                    label = label,
+                    languageCode = label,
+                    isSelected = selectedOfflineCachedSubPath == null && selectedOfflineSub?.first?.absolutePath == f.absolutePath,
+                    badge = "Local"
+                )
+            }
+            val cachedOpts = cachedOfflineSubTracks.map { tr ->
+                com.example.ui.screens.player.VishaSubtitleOption(
+                    id = "cached_${tr.file.absolutePath}",
+                    label = tr.displayLabel,
+                    languageCode = tr.languageCode,
+                    isSelected = selectedOfflineCachedSubPath == tr.file.absolutePath,
+                    badge = "Cached (${tr.sourceTag})"
+                )
+            }
+            diskOpts + cachedOpts
+        }
+
+        com.example.ui.screens.player.VishaSubtitleSideDrawer(
+            visible = activeOfflineRightDrawer == com.example.ui.screens.player.VishaRightDrawer.SUBTITLE && !isOfflineInPip,
+            isFullscreen = isOfflineFullscreen,
+            subtitleOptions = offlineSubOptions,
+            isDownloadingSubtitles = isDownloadingOfflineSub,
+            statusMessage = offlineSubStatusMsg,
+            onSelectSubtitleOption = { opt ->
+                when {
+                    opt == null -> {
+                        selectedOfflineCachedSubPath = null
+                        selectedOfflineSub = null
+                    }
+                    opt.id.startsWith("cached_") -> {
+                        selectedOfflineCachedSubPath = opt.id.removePrefix("cached_")
+                        selectedOfflineSub = null
+                    }
+                    opt.id.startsWith("disk_") -> {
+                        selectedOfflineCachedSubPath = null
+                        val path = opt.id.removePrefix("disk_")
+                        selectedOfflineSub = localSubtitles.firstOrNull { it.first.absolutePath == path }
+                    }
+                }
+                isOfflineControllerVisible = false
+            },
+            onDownloadLanguageCode = { langCode ->
+                offlineCoroutineScope.launch {
+                    isDownloadingOfflineSub = true
+                    offlineSubStatusMsg = null
+                    val downloaded = com.example.tools.SubtitleCacheManager.fetchSubtitleTrackOnDemand(
+                        context = context,
+                        sessionId = offlineSubSessionId,
+                        title = displayTitle,
+                        languageCode = langCode,
+                        isTvShow = epMatch != null,
+                        season = epMatch?.groupValues?.getOrNull(1)?.toIntOrNull(),
+                        episode = epMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+                    )
+                    isDownloadingOfflineSub = false
+                    if (downloaded != null) {
+                        pendingReloadPositionMs = exoPlayer.currentPosition
+                        cachedOfflineSubTracks = (cachedOfflineSubTracks + downloaded).distinctBy { it.file.absolutePath }
+                        selectedOfflineCachedSubPath = downloaded.file.absolutePath
+                        selectedOfflineSub = null
+                        offlineSubReloadToken++
+                        offlineSubStatusMsg = "${downloaded.displayLabel} cached & active (deletes on exit)"
+                    } else {
+                        offlineSubStatusMsg = "No $langCode subtitle found for \"$displayTitle\""
+                    }
+                }
+            },
+            onDismiss = {
+                activeOfflineRightDrawer = com.example.ui.screens.player.VishaRightDrawer.NONE
+                isOfflineControllerVisible = false
+            }
+        )
+
+        if (showOfflineEqualizer) {
+            com.example.ui.screens.player.EqualizerDialog(
+                onDismiss = { showOfflineEqualizer = false }
+            )
+        }
+
+        if (showOfflineInfoDialog) {
+            AlertDialog(
+                onDismissRequest = { showOfflineInfoDialog = false },
+                containerColor = Color(0xFF141820),
+                title = { Text(displayTitle, color = Color.White, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val sizeMb = if (activeFileToPlay.exists()) String.format("%.1f MB", activeFileToPlay.length() / (1024f * 1024f)) else "Stream / Content URI"
+                        Text("Source: ${activeUriOverride ?: activeFileToPlay.absolutePath}", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp)
+                        Text("Size: $sizeMb", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                        Text("Duration: ${com.example.ui.screens.player.formatVishaHms(offlineDurationMs)}", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showOfflineInfoDialog = false }) { Text("Close") }
+                }
+            )
+        }
+
+        if (showOfflineGestureDialog) {
+            AlertDialog(
+                onDismissRequest = { showOfflineGestureDialog = false },
+                containerColor = Color(0xFF141820),
+                title = { Text("Player Gestures", color = Color.White, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("• Swipe Left Up/Down: Screen Brightness", color = Color.White.copy(alpha = 0.88f), fontSize = 13.sp)
+                        Text("• Swipe Right Up/Down: Volume & Boost (0-200%)", color = Color.White.copy(alpha = 0.88f), fontSize = 13.sp)
+                        Text("• Long Press Video: 2X Speed Playback", color = Color.White.copy(alpha = 0.88f), fontSize = 13.sp)
+                        Text("• Double Tap Left / Center / Right: -5s / Play-Pause / +10s", color = Color.White.copy(alpha = 0.88f), fontSize = 13.sp)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showOfflineGestureDialog = false }) { Text("Got it") }
+                }
+            )
+        }
+
+        if (showOfflineDeleteDialog) {
+            AlertDialog(
+                onDismissRequest = { showOfflineDeleteDialog = false },
+                containerColor = Color(0xFF141820),
+                title = { Text("Delete Video?", color = Color.White, fontWeight = FontWeight.Bold) },
+                text = { Text("Permanently delete \"${activeFileToPlay.name}\" from device storage?", color = Color.White.copy(alpha = 0.85f)) },
+                confirmButton = {
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
+                        onClick = {
+                            runCatching { activeFileToPlay.delete() }
+                            showOfflineDeleteDialog = false
+                            com.example.tools.SubtitleCacheManager.clearSessionSubtitles(context, offlineSubSessionId)
+                            offlineActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            offlineActivity?.window?.decorView?.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_VISIBLE
+                            onDismiss()
+                        }
+                    ) { Text("Delete", color = Color.White) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showOfflineDeleteDialog = false }) { Text("Cancel") }
+                }
+            )
+        }
+
+        // Playback Speed Sheet
+        if (activeOfflineSheet == "speed") {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -8743,202 +9161,44 @@ fun OfflinePlayerScreen(
                     modifier = Modifier
                         .align(if (isOfflineFullscreen) Alignment.Center else Alignment.BottomCenter)
                         .padding(if (isOfflineFullscreen) 24.dp else 0.dp)
-                        .fillMaxWidth(if (isOfflineFullscreen) 0.6f else 1f)
-                        .fillMaxHeight(if (isOfflineFullscreen) 0.85f else 0.6f)
+                        .fillMaxWidth(if (isOfflineFullscreen) 0.5f else 1f)
                         .clickable(enabled = false) {},
                     colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1E20)),
                     shape = if (isOfflineFullscreen) RoundedCornerShape(16.dp) else RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(20.dp)
-                    ) {
-                        // Header row
+                    Column(modifier = Modifier.padding(20.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = when (activeOfflineSheet) {
-                                    "player_settings" -> "Playback Settings"
-                                    "subtitle" -> "Select subtitle"
-                                    "speed" -> "Playback speed"
-                                    else -> ""
-                                },
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFFE2E8F0)
-                            )
+                            Text("Playback speed", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFFE2E8F0))
                             IconButton(onClick = { activeOfflineSheet = null }) {
                                 Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color(0xFF94A3B8))
                             }
                         }
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 12.dp),
-                            color = Color.Gray.copy(alpha = 0.2f)
-                        )
-
-                        if (activeOfflineSheet == "player_settings") {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = Color.Gray.copy(alpha = 0.2f))
+                        val speedOptions = listOf("0.5x" to 0.5f, "0.75x" to 0.75f, "1.0x (Normal)" to 1.0f, "1.25x" to 1.25f, "1.5x" to 1.5f, "2.0x" to 2.0f)
+                        speedOptions.chunked(2).forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                // 1. Subtitles
-                                val currentSubText = selectedOfflineSub?.second ?: "Off"
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { activeOfflineSheet = "subtitle" }
-                                        .padding(vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Filled.ClosedCaption, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
-                                        Spacer(modifier = Modifier.width(16.dp))
-                                        Text("Subtitles", color = Color.White, fontSize = 14.sp)
-                                    }
-                                    Text(currentSubText, color = CinematicRed, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                                }
-
-                                // 2. Playback Speed
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { activeOfflineSheet = "speed" }
-                                        .padding(vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Filled.Speed, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
-                                        Spacer(modifier = Modifier.width(16.dp))
-                                        Text("Playback Speed", color = Color.White, fontSize = 14.sp)
-                                    }
-                                    Text("${selectedOfflineSpeed}x", color = CinematicRed, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        } else if (activeOfflineSheet == "subtitle") {
-                            val subtitleOptions = listOf<Pair<java.io.File?, String>>(Pair(null, "None")) + localSubtitles.map { Pair(it.first, it.second) }
-                            val chunked = subtitleOptions.chunked(2)
-                            LazyColumn(
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.fillMaxWidth().weight(1f, fill = false)
-                            ) {
-                                items(chunked.size) { index ->
-                                    val rowItems = chunked[index]
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                rowItems.forEach { (label, valSpeed) ->
+                                    val selected = Math.abs(selectedOfflineSpeed - valSpeed) < 0.05f
+                                    Button(
+                                        onClick = {
+                                            selectedOfflineSpeed = valSpeed
+                                            exoPlayer.setPlaybackSpeed(valSpeed)
+                                            activeOfflineSheet = null
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (selected) com.example.ui.theme.OneUiBlue else Color(0xFF2D2D30)
+                                        ),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.weight(1f).height(46.dp)
                                     ) {
-                                        rowItems.forEach { subItem ->
-                                            val isSelected = (subItem.first == selectedOfflineSub?.first)
-                                            Button(
-                                                onClick = {
-                                                    selectedOfflineSub = if (subItem.first == null) null else Pair(subItem.first!!, subItem.second)
-                                                    if (subItem.first == null) {
-                                                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                                            .buildUpon()
-                                                            .clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_TEXT)
-                                                            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true)
-                                                            .build()
-                                                    } else {
-                                                        val paramsBuilder = exoPlayer.trackSelectionParameters
-                                                            .buildUpon()
-                                                            .clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_TEXT)
-                                                            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
-                                                            .setPreferredTextLanguage(subItem.second)
-
-                                                        val textTracks = exoPlayer.currentTracks.groups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
-                                                        for (group in textTracks) {
-                                                            for (i in 0 until group.length) {
-                                                                val format = group.getTrackFormat(i)
-                                                                if (format.label == subItem.second || format.language == subItem.second || format.id == subItem.second) {
-                                                                    paramsBuilder.setOverrideForType(androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, i))
-                                                                    break
-                                                                }
-                                                            }
-                                                        }
-                                                        exoPlayer.trackSelectionParameters = paramsBuilder.build()
-                                                    }
-                                                    activeOfflineSheet = null
-                                                },
-                                                colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (isSelected) Color(0xFF115E59) else Color(0xFF2D2D30)
-                                                ),
-                                                shape = RoundedCornerShape(8.dp),
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(48.dp)
-                                            ) {
-                                                Text(
-                                                    text = subItem.second,
-                                                    color = if (isSelected) Color(0xFF2DD4BF) else Color.White,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-                                        if (rowItems.size == 1) {
-                                            Spacer(modifier = Modifier.weight(1f))
-                                        }
-                                    }
-                                }
-                            }
-                        } else if (activeOfflineSheet == "speed") {
-                            val speedOptions = listOf("0.5x", "0.75x", "1.0x (Normal)", "1.25x", "1.5x", "2.0x")
-                            val chunked = speedOptions.chunked(2)
-                            LazyColumn(
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.fillMaxWidth().weight(1f, fill = false)
-                            ) {
-                                items(chunked.size) { index ->
-                                    val rowItems = chunked[index]
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        rowItems.forEach { item ->
-                                            val speedVal = when (item) {
-                                                "0.5x" -> 0.5f
-                                                "0.75x" -> 0.75f
-                                                "1.0x (Normal)" -> 1.0f
-                                                "1.25x" -> 1.25f
-                                                "1.5x" -> 1.5f
-                                                "2.0x" -> 2.0f
-                                                else -> 1.0f
-                                            }
-                                            val isSelected = Math.abs(selectedOfflineSpeed - speedVal) < 0.05f
-                                            Button(
-                                                onClick = {
-                                                    selectedOfflineSpeed = speedVal
-                                                    exoPlayer.setPlaybackSpeed(speedVal)
-                                                    activeOfflineSheet = null
-                                                },
-                                                colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (isSelected) Color(0xFF115E59) else Color(0xFF2D2D30)
-                                                ),
-                                                shape = RoundedCornerShape(8.dp),
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(48.dp)
-                                            ) {
-                                                Text(
-                                                    text = item,
-                                                    color = if (isSelected) Color(0xFF2DD4BF) else Color.White,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Medium
-                                                )
-                                            }
-                                        }
-                                        if (rowItems.size == 1) {
-                                            Spacer(modifier = Modifier.weight(1f))
-                                        }
+                                        Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                     }
                                 }
                             }

@@ -1,0 +1,160 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidProvider(provider) {
+      return provider in ['moviebox', 'anifam', 'castle', 'mxplayer', 'tmdb'];
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.displayName is string &&
+             data.displayName.size() >= 1 &&
+             data.displayName.size() <= 80 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             data.activeProvider is string &&
+             data.activeProvider in ['moviebox', 'anifam', 'castle', 'mxplayer'] &&
+             data.defaultStreamQuality is string &&
+             data.defaultStreamQuality in ['Auto', 'Highest', '1080p', '720p', '480p', '360p'] &&
+             data.localIso is string &&
+             data.localIso.size() >= 2 &&
+             data.localIso.size() <= 10 &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidWatchlistItem(data) {
+      return data.subjectId is string &&
+             data.subjectId.size() >= 1 &&
+             data.subjectId.size() <= 128 &&
+             isValidProvider(data.provider) &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 200 &&
+             data.poster is string &&
+             data.poster.size() <= 1000 &&
+             data.isTvShow is bool &&
+             (!('rating' in data) || (data.rating is string && data.rating.size() <= 20)) &&
+             (!('year' in data) || (data.year is string && data.year.size() <= 20)) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidWatchHistoryItem(data) {
+      return data.subjectId is string &&
+             data.subjectId.size() >= 1 &&
+             data.subjectId.size() <= 128 &&
+             isValidProvider(data.provider) &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 200 &&
+             data.poster is string &&
+             data.poster.size() <= 1000 &&
+             data.isTvShow is bool &&
+             data.season is int &&
+             data.season >= 0 &&
+             data.season <= 200 &&
+             data.episode is int &&
+             data.episode >= 0 &&
+             data.episode <= 5000 &&
+             data.seeTime is int &&
+             data.seeTime >= 0 &&
+             data.totalTime is int &&
+             data.totalTime >= 0 &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'activeProvider', 'defaultStreamQuality', 'localIso', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'activeProvider', 'defaultStreamQuality', 'localIso', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'activeProvider', 'defaultStreamQuality', 'localIso', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /watchlist/{itemId} {
+        allow get: if isOwner(userId) && isValidId(itemId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(itemId) &&
+                         incoming().keys().hasAll(['subjectId', 'provider', 'name', 'poster', 'isTvShow', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['subjectId', 'provider', 'name', 'poster', 'isTvShow', 'rating', 'year', 'createdAt', 'updatedAt']) &&
+                         isValidWatchlistItem(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(itemId) &&
+                         incoming().subjectId == existing().subjectId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidWatchlistItem(incoming()) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['provider', 'name', 'poster', 'isTvShow', 'rating', 'year', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(itemId);
+      }
+
+      match /history/{historyId} {
+        allow get: if isOwner(userId) && isValidId(historyId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(historyId) &&
+                         incoming().keys().hasAll(['subjectId', 'provider', 'name', 'poster', 'isTvShow', 'season', 'episode', 'seeTime', 'totalTime', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['subjectId', 'provider', 'name', 'poster', 'isTvShow', 'season', 'episode', 'seeTime', 'totalTime', 'createdAt', 'updatedAt']) &&
+                         isValidWatchHistoryItem(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(historyId) &&
+                         incoming().subjectId == existing().subjectId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidWatchHistoryItem(incoming()) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['provider', 'name', 'poster', 'isTvShow', 'season', 'episode', 'seeTime', 'totalTime', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(historyId);
+      }
+    }
+  }
+}

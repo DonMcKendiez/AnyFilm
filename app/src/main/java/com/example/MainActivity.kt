@@ -8,15 +8,48 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.firebase.FirebaseSyncRepository
+import com.example.data.firebase.configureAppCheck
 import com.example.data.network.LocalMovieBoxServer
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.MovieBoxApp
 import com.example.ui.theme.MyApplicationTheme
+import com.example.ui.viewmodel.CloudSyncViewModel
 import com.example.ui.viewmodel.MovieViewModel
 import com.example.util.AppNotificationHelper
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.callbackFlow
+
+internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
+    val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+        trySend(firebaseAuth.currentUser)
+    }
+    addAuthStateListener(listener)
+    awaitClose { removeAuthStateListener(listener) }
+}
+
+object ExternalIntentBus {
+    val sharedDownloaderUrl = MutableStateFlow<String?>(null)
+    val externalMediaUri = MutableStateFlow<Pair<android.net.Uri, String?>?>(null)
+}
 
 class MainActivity : AppCompatActivity() {
-    private val viewModel: MovieViewModel by viewModels()
+    private var activeMovieViewModel: MovieViewModel? = null
     private var localServer: LocalMovieBoxServer? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -34,11 +67,16 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // STEP 1: Configure Firebase App Check synchronously with launch intent before any UI or Firebase calls
+        configureAppCheck(this, intent)
+
         // Anti-tamper & Anti-Frida environment check
         if (com.example.util.SecurityGuard.isFridaOrHookDetected()) {
             finishAffinity()
             return
         }
+
+        handleExternalMediaOrShareIntent(intent)
 
         AppNotificationHelper.ensureChannels(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -52,17 +90,17 @@ class MainActivity : AppCompatActivity() {
                 prefs.welcomeNotificationSent = true
             }
         }
-        
+
         try {
             com.google.android.gms.cast.framework.CastContext.getSharedInstance(this)
         } catch (e: Exception) {
             e.printStackTrace()
         }
-        
+
         // Initialize DNS-over-HTTPS before network/image clients
         com.example.data.network.AppDohDns.init(applicationContext)
 
-        // Start local MovieBox proxy server automatically inside the phone when opened
+        // Start local DMXplay+ proxy server automatically inside the phone when opened
         localServer = LocalMovieBoxServer.getInstance(applicationContext, 3000)
         localServer?.start()
 
@@ -89,36 +127,102 @@ class MainActivity : AppCompatActivity() {
             .okHttpClient(imageOkHttpClient)
             .memoryCache {
                 coil.memory.MemoryCache.Builder(applicationContext)
-                    .maxSizePercent(0.35) // 35% app memory dedicated to instant poster display
+                    .maxSizePercent(0.35)
                     .strongReferencesEnabled(true)
                     .build()
             }
             .diskCache {
                 coil.disk.DiskCache.Builder()
                     .directory(applicationContext.cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(250L * 1024 * 1024) // 250MB persistent fast disk cache
+                    .maxSizeBytes(250L * 1024 * 1024)
                     .build()
             }
-            .respectCacheHeaders(false) // Cache posters aggressively regardless of remote headers
-            .crossfade(false) // Instant 0ms transition for zero display lag
-            .allowHardware(true) // Direct GPU rendering for fastest draw speed
-            .allowRgb565(true) // Reduce memory footprint by 50% for 2x faster bitmap decode
+            .respectCacheHeaders(false)
+            .crossfade(false)
+            .allowHardware(true)
+            .allowRgb565(true)
             .build()
         coil.Coil.setImageLoader(imageLoader)
 
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = androidx.activity.SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            ),
+            navigationBarStyle = androidx.activity.SystemBarStyle.auto(
+                android.graphics.Color.argb(0xE6, 0xF2, 0xF3, 0xF7),
+                android.graphics.Color.argb(0xE6, 0x00, 0x00, 0x00)
+            )
+        )
         setContent {
             MyApplicationTheme {
-                MovieBoxApp(viewModel = viewModel)
+                val currentUser by Firebase.auth.authStateFlow()
+                    .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
+                val user = currentUser
+                if (user == null) {
+                    AuthScreen(onAuthSuccess = {})
+                } else {
+                    key(user.uid) {
+                        val cloudSyncViewModel: CloudSyncViewModel = viewModel(
+                            key = "cloud_${user.uid}",
+                            factory = viewModelFactory {
+                                initializer {
+                                    val app = checkNotNull(this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY])
+                                    val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
+                                    CloudSyncViewModel(FirebaseSyncRepository(db), user.uid)
+                                }
+                            }
+                        )
+                        val movieViewModel: MovieViewModel = viewModel(
+                            key = "movie_${user.uid}",
+                            factory = viewModelFactory {
+                                initializer {
+                                    val app = checkNotNull(this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY])
+                                    val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
+                                    MovieViewModel(app, FirebaseSyncRepository(db), user.uid)
+                                }
+                            }
+                        )
+                        DisposableEffect(movieViewModel) {
+                            activeMovieViewModel = movieViewModel
+                            movieViewModel.handleNotificationIntent(intent)
+                            onDispose {
+                                if (activeMovieViewModel === movieViewModel) {
+                                    activeMovieViewModel = null
+                                }
+                            }
+                        }
+                        MovieBoxApp(viewModel = movieViewModel, cloudSyncViewModel = cloudSyncViewModel)
+                    }
+                }
             }
         }
-        viewModel.handleNotificationIntent(intent)
+    }
+
+    private fun handleExternalMediaOrShareIntent(incoming: Intent?) {
+        if (incoming == null) return
+        when (incoming.action) {
+            Intent.ACTION_SEND -> {
+                val sharedText = incoming.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+                if (!sharedText.isNullOrBlank()) {
+                    val urlMatch = Regex("https?://\\S+").find(sharedText)?.value ?: sharedText
+                    ExternalIntentBus.sharedDownloaderUrl.value = urlMatch
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                val dataUri = incoming.data
+                if (dataUri != null) {
+                    ExternalIntentBus.externalMediaUri.value = dataUri to incoming.type
+                }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        viewModel.handleNotificationIntent(intent)
+        handleExternalMediaOrShareIntent(intent)
+        activeMovieViewModel?.handleNotificationIntent(intent)
     }
 
     override fun onDestroy() {
@@ -130,7 +234,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (viewModel.playInfo != null) {
+        val prefs = com.example.data.preferences.PreferencesManager(this)
+        if (prefs.autoPipEnabled && activeMovieViewModel?.playInfo != null) {
             val pipBuilder = android.app.PictureInPictureParams.Builder()
             val aspectRatio = android.util.Rational(16, 9)
             pipBuilder.setAspectRatio(aspectRatio)

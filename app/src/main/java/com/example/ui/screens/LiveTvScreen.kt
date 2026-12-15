@@ -368,6 +368,8 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("livetv_prefs", Context.MODE_PRIVATE) }
+    val appPrefs = remember { com.example.data.preferences.PreferencesManager(context) }
+    val dao = remember(context) { com.example.data.local.MovieDatabase.getDatabase(context).movieDao() }
     val appIcon = remember(context) {
         try {
             context.packageManager.getApplicationIcon(context.packageName)
@@ -382,20 +384,47 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
         }
     }
 
-    // Persistent country selection (Default on fresh install is India Geo-Locked)
+    // Region state: respects PreferencesManager auto-detection or Settings manual override
     var selectedCountryCode by remember {
-        mutableStateOf(prefs.getString("selected_country_code", "IN_GEO") ?: "IN_GEO")
+        mutableStateOf(
+            if (!appPrefs.iptvAutoDetectLocation && appPrefs.iptvCountryIso.isNotBlank()) {
+                appPrefs.iptvCountryIso.uppercase()
+            } else {
+                prefs.getString("selected_country_code", appPrefs.iptvCountryIso.ifBlank { "IN" }.uppercase()) ?: "IN"
+            }
+        )
     }
     var selectedCountryName by remember {
-        mutableStateOf(prefs.getString("selected_country_name", "India Geo-Locked") ?: "India Geo-Locked")
+        mutableStateOf(
+            if (!appPrefs.iptvAutoDetectLocation && appPrefs.iptvCountryName.isNotBlank()) {
+                appPrefs.iptvCountryName
+            } else {
+                prefs.getString("selected_country_name", com.example.data.repository.IptvEpgRepository.isoToDisplayName(selectedCountryCode))
+                    ?: com.example.data.repository.IptvEpgRepository.isoToDisplayName(selectedCountryCode)
+            }
+        )
     }
     var selectedCountryFlag by remember {
-        mutableStateOf(prefs.getString("selected_country_flag", "🇮🇳") ?: "🇮🇳")
+        mutableStateOf(
+            com.example.data.repository.IptvEpgRepository.isoToFlagEmoji(selectedCountryCode)
+        )
+    }
+    var isAutoDetectedRegion by remember { mutableStateOf(appPrefs.iptvAutoDetectLocation) }
+
+    val reloadTrigger = viewModel?.liveTvReloadVersion ?: 0
+
+    // Re-resolve region whenever Settings changes auto-detect or country
+    LaunchedEffect(reloadTrigger) {
+        val resolved = com.example.data.repository.IptvEpgRepository.resolveInitialRegion(context)
+        isAutoDetectedRegion = resolved.isAutoDetected
+        selectedCountryCode = resolved.code
+        selectedCountryName = resolved.name
+        selectedCountryFlag = resolved.flag
     }
 
-    var channels by remember(selectedCountryCode) {
+    var channels by remember(selectedCountryCode, reloadTrigger) {
         val memTime = channelsMemoryFetchTime[selectedCountryCode] ?: 0L
-        val isMemValid = (System.currentTimeMillis() - memTime) <= CHANNELS_CACHE_EXPIRY_MS
+        val isMemValid = (System.currentTimeMillis() - memTime) <= CHANNELS_CACHE_EXPIRY_MS && appPrefs.iptvCustomM3uUrl.isBlank()
         val initialList = if (isMemValid) {
             cachedChannelsByCountry[selectedCountryCode] ?: emptyList()
         } else {
@@ -404,18 +433,41 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
         }
         mutableStateOf<List<UnifiedChannel>>(initialList)
     }
-    var isLoading by remember(selectedCountryCode) {
-        mutableStateOf(channels.isEmpty())
-    }
+    var xmltvMap by remember { mutableStateOf<Map<String, List<com.example.data.model.EpgProgramme>>>(emptyMap()) }
+    var isLoading by remember(selectedCountryCode, reloadTrigger) { mutableStateOf(channels.isEmpty()) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var selectedCategory by remember { mutableStateOf("All") }
     var searchQuery by remember { mutableStateOf("") }
+    var showSearchBar by remember { mutableStateOf(false) }
+    var isEpgGuideMode by remember { mutableStateOf(true) }
     var showCountryDialog by remember { mutableStateOf(false) }
 
-    // Active streaming channel state
-    var activePlayingChannel by remember { mutableStateOf<UnifiedChannel?>(null) }
+    // Favorite channel IDs persisted in livetv_prefs
+    var favoriteChannelIds by remember {
+        mutableStateOf(prefs.getStringSet("favorite_channel_ids", emptySet())?.toSet() ?: emptySet())
+    }
 
-    // Pre-warm ClearKey database in background so first channel tap is instant
+    // Active reminders from Room for glowing bell badges in DStv EPG
+    val allReminders by dao.getAllReminders().collectAsState(initial = emptyList())
+    val remindedProgrammeIds = remember(allReminders) {
+        allReminders.filter { it.reminderType == "EPG_PROGRAMME" }.map { it.id }.toSet()
+    }
+
+    // Live clock ticking every 30s so EPG timeline needle & progress bars stay accurate
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    // Active streaming channel & highlighted hero channel + Programme Info sheet state
+    var activePlayingChannel by remember { mutableStateOf<UnifiedChannel?>(null) }
+    var featuredChannel by remember { mutableStateOf<UnifiedChannel?>(null) }
+    var selectedProgrammePair by remember { mutableStateOf<Pair<com.example.data.model.IptvGuideChannel, com.example.data.model.EpgProgramme>?>(null) }
+
+    // Pre-warm ClearKey database in background
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             if (fallbackKeysCache == null) {
@@ -431,16 +483,15 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
         }
     }
 
-    // Load channels whenever selected country changes
-    LaunchedEffect(selectedCountryCode) {
+    // Load channels + iptv-org metadata + custom XMLTV EPG whenever region or custom URL changes
+    LaunchedEffect(selectedCountryCode, reloadTrigger) {
         errorMessage = null
         selectedCategory = "All"
+        val customM3u = appPrefs.iptvCustomM3uUrl
+        val customXmltv = appPrefs.iptvCustomXmltvUrl
 
-        // 1. Instant display from disk cache if memory was empty
-        if (channels.isEmpty()) {
-            val diskCached = withContext(Dispatchers.IO) {
-                loadChannelsFromDisk(context, selectedCountryCode)
-            }
+        if (channels.isEmpty() && customM3u.isBlank()) {
+            val diskCached = withContext(Dispatchers.IO) { loadChannelsFromDisk(context, selectedCountryCode) }
             if (!diskCached.isNullOrEmpty()) {
                 cachedChannelsByCountry[selectedCountryCode] = diskCached
                 channelsMemoryFetchTime[selectedCountryCode] = System.currentTimeMillis()
@@ -450,10 +501,16 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
                 isLoading = true
             }
         }
+
         try {
+            val xmlDeferred = coroutineScope.async(Dispatchers.IO) {
+                com.example.data.repository.IptvEpgRepository.fetchXmltvProgrammes(context, customXmltv)
+            }
             val fetchedChannels = withContext(Dispatchers.IO) {
-                if (selectedCountryCode == "IN_GEO") {
-                    // 1. Primary: Worker JioTV M3U playlist (Direct streams, ClearKeys, and tokens)
+                if (customM3u.isNotBlank()) {
+                    val customList = com.example.data.repository.IptvEpgRepository.fetchM3uFromUrl(customM3u)
+                    com.example.data.repository.IptvEpgRepository.enrichChannelsWithIptvOrgMeta(context, customList)
+                } else if (selectedCountryCode == "IN_GEO") {
                     val jioDeferred = async {
                         try {
                             val timestamp = System.currentTimeMillis()
@@ -480,8 +537,6 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
                                     }
                                 } catch (_: Exception) {}
                             }
-
-                            // Secondary fallback: if primary playlist failed or empty, fallback to Manish worker
                             if (parsedChannels.isEmpty()) {
                                 try {
                                     val (manishList, _, _) = fetchManishWorkerChannels()
@@ -509,83 +564,44 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
                                     }
                                 } catch (_: Exception) {}
                             }
-
                             parsedChannels
                         } catch (_: Exception) {
                             emptyList()
                         }
                     }
 
-                    // 2. Always show FanCode (fancode.m3u) in its own category
                     val fancodeDeferred = async {
                         try {
                             val timestamp = System.currentTimeMillis()
                             val fcUrl = "https://raw.githubusercontent.com/sayanpal514-hue/FANCODE-AUTO-UPDATED-PLAYLIST/main/fancode.m3u?t=$timestamp"
-                            val fcReq = Request.Builder()
-                                .url(fcUrl)
-                                .header("Cache-Control", "no-cache, no-store, must-revalidate")
-                                .header("Pragma", "no-cache")
-                                .build()
+                            val fcReq = Request.Builder().url(fcUrl).header("Cache-Control", "no-cache").build()
                             val fcResp = liveHttpClient.newCall(fcReq).execute()
                             if (fcResp.isSuccessful) {
-                                val fcBody = fcResp.body?.string() ?: ""
-                                parseM3uChannels(fcBody).map {
-                                    it.copy(
-                                        category = "Fancode",
-                                        isJioTv = false
-                                    )
-                                }
-                            } else {
-                                emptyList()
-                            }
-                        } catch (_: Exception) {
-                            emptyList()
-                        }
+                                parseM3uChannels(fcResp.body?.string() ?: "").map { it.copy(category = "Sports", isJioTv = false) }
+                            } else emptyList()
+                        } catch (_: Exception) { emptyList() }
                     }
 
-                    // 3. Sony LIV (sony.m3u) strictly isolated in its own separate Sony LIV section
                     val sonyDeferred = async {
                         try {
                             val timestamp = System.currentTimeMillis()
                             val sonyUrl = "https://raw.githubusercontent.com/sportlive18/Sonyliv-Playlist-Autoupdate/main/sony.m3u?t=$timestamp"
-                            val sonyReq = Request.Builder()
-                                .url(sonyUrl)
-                                .header("Cache-Control", "no-cache, no-store, must-revalidate")
-                                .header("Pragma", "no-cache")
-                                .build()
+                            val sonyReq = Request.Builder().url(sonyUrl).header("Cache-Control", "no-cache").build()
                             val sonyResp = liveHttpClient.newCall(sonyReq).execute()
                             if (sonyResp.isSuccessful) {
-                                val sonyBody = sonyResp.body?.string() ?: ""
-                                parseM3uChannels(sonyBody).map { ch ->
-                                    val mappedLogo = ch.logo?.takeIf { it.isNotBlank() } ?: getSonyChannelLogo(ch.name)
+                                parseM3uChannels(sonyResp.body?.string() ?: "").map { ch ->
                                     ch.copy(
                                         category = "Sony LIV",
-                                        logo = mappedLogo,
+                                        logo = ch.logo?.takeIf { it.isNotBlank() } ?: getSonyChannelLogo(ch.name),
                                         isJioTv = false
                                     )
                                 }
-                            } else {
-                                emptyList()
-                            }
-                        } catch (_: Exception) {
-                            emptyList()
-                        }
+                            } else emptyList()
+                        } catch (_: Exception) { emptyList() }
                     }
 
-                    val jioChannels = jioDeferred.await()
-                    val fancodeChannels = fancodeDeferred.await()
-                    val sonyChannels = sonyDeferred.await()
-
-                    val mergedChannels = mutableListOf<UnifiedChannel>()
-
-                    // Separate sections: Sony LIV, FanCode, and Primary Jio channels (kept distinct)
-                    mergedChannels.addAll(sonyChannels)
-                    mergedChannels.addAll(fancodeChannels)
-                    mergedChannels.addAll(jioChannels)
-
-                    mergedChannels
+                    sonyDeferred.await() + fancodeDeferred.await() + jioDeferred.await()
                 } else if (selectedCountryCode == "AF") {
-                    // AnyFilm TV (1,088+ Global Channels: Sports, beIN, Movies, Kids, etc.)
                     val urls = listOf(
                         "https://tv-api.isplay.my.id/api/v1/playlist.m3u",
                         "https://raw.githubusercontent.com/dhasap/dhanytv/main/dhanytv.m3u"
@@ -593,14 +609,10 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
                     var channelsList = emptyList<UnifiedChannel>()
                     for (u in urls) {
                         try {
-                            val req = Request.Builder()
-                                .url(u)
-                                .header("User-Agent", "Mozilla/5.0")
-                                .build()
+                            val req = Request.Builder().url(u).header("User-Agent", "Mozilla/5.0").build()
                             val resp = liveHttpClient.newCall(req).execute()
                             if (resp.isSuccessful) {
-                                val body = resp.body?.string().orEmpty()
-                                val parsed = parseAnyFilmTvM3u(body)
+                                val parsed = parseAnyFilmTvM3u(resp.body?.string().orEmpty())
                                 if (parsed.isNotEmpty()) {
                                     channelsList = parsed
                                     break
@@ -610,24 +622,33 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
                     }
                     channelsList
                 } else {
-                    // M3U stream catalog from iptv-org
+                    // Geo-matched iptv-org country M3U + channels.json metadata enrichment
                     val countryParam = selectedCountryCode.lowercase()
                     val url = "https://iptv-org.github.io/iptv/countries/$countryParam.m3u"
                     val req = Request.Builder().url(url).build()
                     val resp = liveHttpClient.newCall(req).execute()
-                    if (!resp.isSuccessful) {
-                        throw Exception("No playlist available for $selectedCountryName")
+                    val rawList = if (resp.isSuccessful) {
+                        parseM3uChannels(resp.body?.string() ?: "").distinctBy { it.id to it.name }
+                    } else {
+                        // Graceful fallback to global DMXplay+ TV playlist if country playlist is empty
+                        val fbReq = Request.Builder().url("https://iptv-org.github.io/iptv/index.category.m3u").build()
+                        val fbResp = liveHttpClient.newCall(fbReq).execute()
+                        if (fbResp.isSuccessful) {
+                            parseM3uChannels(fbResp.body?.string() ?: "").take(180)
+                        } else {
+                            throw Exception("No iptv-org playlist available for $selectedCountryName")
+                        }
                     }
-                    val m3uContent = resp.body?.string() ?: ""
-                    parseM3uChannels(m3uContent).distinctBy { it.id to it.name }
+                    com.example.data.repository.IptvEpgRepository.enrichChannelsWithIptvOrgMeta(context, rawList)
                 }
             }
+            xmltvMap = xmlDeferred.await()
             if (fetchedChannels.isNotEmpty()) {
                 channels = fetchedChannels
-                cachedChannelsByCountry[selectedCountryCode] = fetchedChannels
-                channelsMemoryFetchTime[selectedCountryCode] = System.currentTimeMillis()
-                withContext(Dispatchers.IO) {
-                    saveChannelsToDisk(context, selectedCountryCode, fetchedChannels)
+                if (customM3u.isBlank()) {
+                    cachedChannelsByCountry[selectedCountryCode] = fetchedChannels
+                    channelsMemoryFetchTime[selectedCountryCode] = System.currentTimeMillis()
+                    withContext(Dispatchers.IO) { saveChannelsToDisk(context, selectedCountryCode, fetchedChannels) }
                 }
             }
         } catch (e: Exception) {
@@ -639,40 +660,87 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
         }
     }
 
-    // Dynamic Categories extracted from the current channel list
+    // Handle notification deep-link tuning into specific channel
+    val pendingTargetChannel = viewModel?.pendingLiveChannelId
+    LaunchedEffect(pendingTargetChannel, channels) {
+        if (!pendingTargetChannel.isNullOrBlank() && channels.isNotEmpty()) {
+            val match = channels.firstOrNull {
+                it.id == pendingTargetChannel || it.name.equals(pendingTargetChannel, ignoreCase = true)
+            }
+            if (match != null) {
+                featuredChannel = match
+                viewModel?.isLiveTvPlaying = true
+                activePlayingChannel = match
+                viewModel?.pendingLiveChannelId = null
+            }
+        }
+    }
+
     val categories = remember(channels) {
-        val list = mutableListOf("All")
+        val list = mutableListOf("All", "★ Favorites")
         val parsedCategories = channels.map { it.category }
             .filter { it.isNotBlank() && !it.equals("general", ignoreCase = true) }
             .distinct()
-            .toMutableList()
-        if (channels.any { it.category.equals("Kids", ignoreCase = true) } && !parsedCategories.contains("Kids")) {
-            parsedCategories.add("Kids")
-        }
-        parsedCategories.sort()
+            .sorted()
         list.addAll(parsedCategories)
         list
     }
 
-    // Filter channels by Category and Search query
-    val filteredChannels = remember(channels, selectedCategory, searchQuery) {
+    val filteredChannels = remember(channels, selectedCategory, searchQuery, favoriteChannelIds) {
         channels.filter { ch ->
             val matchesCategory = when (selectedCategory) {
                 "All" -> true
+                "★ Favorites" -> ch.id in favoriteChannelIds
                 "Kids" -> ch.category.equals("Kids", ignoreCase = true) ||
                         ch.name.contains("cartoon", ignoreCase = true) ||
-                        ch.name.contains("pogo", ignoreCase = true) ||
-                        ch.name.contains("hungama", ignoreCase = true) ||
                         ch.name.contains("disney", ignoreCase = true) ||
                         ch.name.contains("nick", ignoreCase = true) ||
-                        ch.name.contains("sonic", ignoreCase = true) ||
-                        ch.name.contains("animax", ignoreCase = true) ||
-                        ch.name.contains("power kids", ignoreCase = true) ||
-                        ch.name.contains("gubbare", ignoreCase = true)
+                        ch.name.contains("pogo", ignoreCase = true)
                 else -> ch.category.equals(selectedCategory, ignoreCase = true)
             }
             val matchesSearch = searchQuery.isBlank() || ch.name.contains(searchQuery, ignoreCase = true)
             matchesCategory && matchesSearch
+        }
+    }
+
+    // Build 24-hour DStv EPG Guide entries for filtered channels (capped smoothly at 180 rows for instant 60fps scroll)
+    val guideChannels = remember(filteredChannels, xmltvMap, nowMs / 1_800_000L) {
+        filteredChannels.take(180).mapIndexed { index, ch ->
+            com.example.data.model.IptvGuideChannel(
+                channel = ch,
+                channelNumber = 101 + index,
+                epgChannelId = ch.id,
+                programmes = com.example.data.repository.IptvEpgRepository.buildScheduleForChannel(ch, xmltvMap, nowMs)
+            )
+        }
+    }
+
+    val heroGuideChannel = remember(guideChannels, featuredChannel) {
+        val targetId = featuredChannel?.id
+        guideChannels.firstOrNull { it.channel.id == targetId } ?: guideChannels.firstOrNull()
+    }
+
+    val epgHorizontalScroll = androidx.compose.foundation.rememberScrollState()
+
+    val toggleProgrammeReminder: (com.example.data.model.IptvGuideChannel, com.example.data.model.EpgProgramme) -> Unit = { gCh, prog ->
+        coroutineScope.launch {
+            if (prog.id in remindedProgrammeIds) {
+                com.example.util.ReminderScheduler.cancelReminder(context, prog.id)
+                android.widget.Toast.makeText(context, "Reminder removed", android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                val reminder = com.example.data.local.ScheduledReminderEntity(
+                    id = prog.id,
+                    reminderType = "EPG_PROGRAMME",
+                    title = prog.title,
+                    subtitle = "Starting at ${formatClockTime(prog.startTimeMs)} on CH ${gCh.channelNumber} ${gCh.channel.name}",
+                    posterOrLogoUrl = gCh.channel.logo.orEmpty(),
+                    triggerAtMs = (prog.startTimeMs - 5 * 60_000L).coerceAtLeast(System.currentTimeMillis() + 5_000L),
+                    channelId = gCh.channel.id,
+                    channelName = gCh.channel.name
+                )
+                com.example.util.ReminderScheduler.scheduleReminder(context, reminder)
+                android.widget.Toast.makeText(context, "Reminder set for ${prog.title}", android.widget.Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -684,9 +752,10 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 10.dp)
+                .statusBarsPadding()
+                .padding(top = 6.dp)
         ) {
-            // Header: Live TV + Channel Count + Country Selector Pill
+            // DStv Top Bar: Live TV Badge + Channel count + Search/Grid toggles + Geo Region Pill
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -698,98 +767,124 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
                     Box(
                         modifier = Modifier
                             .width(4.dp)
-                            .height(20.dp)
-                            .background(CinematicRed, RoundedCornerShape(2.dp))
+                            .height(22.dp)
+                            .background(OneUiBlue, CircleShape)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Live TV",
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "${channels.size} channels",
-                        fontSize = 13.sp,
-                        color = TextSecondary
-                    )
+                    Column {
+                        Text(
+                            text = "Live TV Guide",
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "${channels.size} channels • ${if (isAutoDetectedRegion) "Auto Geo" else "Selected"}",
+                            fontSize = 11.5.sp,
+                            color = OneUiCyan
+                        )
+                    }
                 }
 
-                // Country Selector Pill (Flag + ISO Code)
                 Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(ObsidianCard)
-                        .clickable { showCountryDialog = true }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (selectedCountryCode == "AF") {
-                        AsyncImage(
-                            model = appIcon ?: com.example.R.mipmap.ic_launcher_fg,
-                            contentDescription = "AnyFilm TV",
-                            modifier = Modifier.size(16.dp).clip(CircleShape),
-                            contentScale = ContentScale.Crop
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "AF",
-                            color = TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    } else {
+                    FilledTonalIconButton(
+                        onClick = { showSearchBar = !showSearchBar },
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = if (showSearchBar) OneUiBlue.copy(alpha = 0.25f) else ObsidianCard
+                        ),
+                        modifier = Modifier.size(38.dp)
+                    ) {
                         Icon(
-                            imageVector = Icons.Filled.Public,
-                            contentDescription = "Country",
-                            tint = TextSecondary,
-                            modifier = Modifier.size(15.dp)
+                            Icons.Filled.Search,
+                            contentDescription = "Search Channels",
+                            tint = if (showSearchBar) OneUiCyan else TextPrimary,
+                            modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(text = selectedCountryFlag, fontSize = 14.sp)
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = if (selectedCountryCode == "IN_GEO") "IN (GEO)" else selectedCountryCode,
-                            color = TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
+                    }
+
+                    FilledTonalIconButton(
+                        onClick = { isEpgGuideMode = !isEpgGuideMode },
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = ObsidianCard
+                        ),
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isEpgGuideMode) Icons.Filled.GridView else Icons.Filled.ViewTimeline,
+                            contentDescription = if (isEpgGuideMode) "Grid View" else "DStv Guide View",
+                            tint = OneUiCyan,
+                            modifier = Modifier.size(18.dp)
                         )
+                    }
+
+                    // Country Selector Pill (Auto-detected Flag + ISO Code)
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(ObsidianCard)
+                            .clickable { showCountryDialog = true }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (selectedCountryCode == "AF") {
+                            AsyncImage(
+                                model = appIcon ?: com.example.R.mipmap.ic_launcher_fg,
+                                contentDescription = "DMXplay+ TV",
+                                modifier = Modifier.size(16.dp).clip(CircleShape),
+                                contentScale = ContentScale.Crop
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(text = "AF", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        } else {
+                            Text(text = selectedCountryFlag, fontSize = 14.sp)
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (selectedCountryCode == "IN_GEO") "IN (GEO)" else selectedCountryCode,
+                                color = TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
 
-            // Search Box
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                placeholder = { Text("Search channel...", color = TextSecondary, fontSize = 13.sp) },
-                leadingIcon = {
-                    Icon(Icons.Filled.Search, contentDescription = "Search", tint = TextSecondary, modifier = Modifier.size(20.dp))
-                },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Filled.Close, contentDescription = "Clear", tint = TextSecondary)
+            // Expandable Search Pill
+            AnimatedVisibility(visible = showSearchBar || searchQuery.isNotEmpty()) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    placeholder = { Text("Search channels or genres...", color = TextSecondary, fontSize = 13.sp) },
+                    leadingIcon = {
+                        Icon(Icons.Filled.Search, contentDescription = "Search", tint = OneUiCyan, modifier = Modifier.size(20.dp))
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Filled.Close, contentDescription = "Clear", tint = TextSecondary)
+                            }
                         }
-                    }
-                },
-                singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = CinematicRed,
-                    unfocusedBorderColor = ObsidianCard,
-                    focusedContainerColor = ObsidianCard,
-                    unfocusedContainerColor = ObsidianCard,
-                    focusedTextColor = TextPrimary,
-                    unfocusedTextColor = TextPrimary
-                ),
-                shape = RoundedCornerShape(12.dp)
-            )
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = OneUiBlue,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.14f),
+                        focusedContainerColor = ObsidianCard,
+                        unfocusedContainerColor = ObsidianCard,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    shape = CircleShape
+                )
+            }
 
-            // Category Tabs Bar
+            // Category Capsule Chips
             if (categories.size > 1) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
@@ -800,8 +895,8 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
                         val isSelected = selectedCategory == cat
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(if (isSelected) CinematicRed else ObsidianCard)
+                                .clip(CircleShape)
+                                .background(if (isSelected) OneUiBlue else ObsidianCard)
                                 .clickable { selectedCategory = cat }
                                 .padding(horizontal = 16.dp, vertical = 7.dp)
                         ) {
@@ -816,48 +911,89 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
                 }
             }
 
-            // Main Channel List / Grid
+            // DStv Featured Channel Hero Card
+            if (!isLoading && errorMessage == null && heroGuideChannel != null && isEpgGuideMode) {
+                val nextProg = heroGuideChannel.nextProgramme(nowMs)
+                DStvFeaturedHeroCard(
+                    guideChannel = heroGuideChannel,
+                    nowMs = nowMs,
+                    isNextReminded = nextProg?.id in remindedProgrammeIds,
+                    onWatchNow = {
+                        viewModel?.isLiveTvPlaying = true
+                        activePlayingChannel = heroGuideChannel.channel
+                    },
+                    onToggleRemindNext = { prog ->
+                        toggleProgrammeReminder(heroGuideChannel, prog)
+                    }
+                )
+            }
+
+            // Main Body: Loading / Error / Empty / DStv EPG Guide or Grid
             if (isLoading) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(color = CinematicRed, modifier = Modifier.size(36.dp))
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text("Loading $selectedCountryName channels...", color = TextSecondary, fontSize = 14.sp)
-                    }
+                    com.example.ui.components.DmxWaveformLoader(
+                        caption = "Loading $selectedCountryName TV Guide..."
+                    )
                 }
             } else if (errorMessage != null) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
-                        Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = CinematicRed, modifier = Modifier.size(46.dp))
+                        Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = CoralRed, modifier = Modifier.size(46.dp))
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("Could Not Load Channels", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("Could Not Load TV Guide", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         Text(errorMessage ?: "", color = TextSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
                         Spacer(modifier = Modifier.height(16.dp))
                         Button(
-                            onClick = {
-                                selectedCountryCode = selectedCountryCode // Re-trigger LaunchedEffect
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = CinematicRed),
-                            shape = RoundedCornerShape(8.dp)
+                            onClick = { viewModel?.let { it.liveTvReloadVersion++ } },
+                            colors = ButtonDefaults.buttonColors(containerColor = OneUiBlue),
+                            shape = CircleShape
                         ) {
-                            Text("Retry")
+                            Text("Retry", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             } else if (filteredChannels.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Filled.TvOff, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(46.dp))
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text("No channels found", color = TextSecondary, fontSize = 15.sp)
-                    }
+                    com.example.ui.components.DmxEmptyState(
+                        title = "No Channels Matched",
+                        subtitle = "Try another category or change your IPTV country in Settings."
+                    )
                 }
+            } else if (isEpgGuideMode) {
+                DStvEpgGuideGrid(
+                    guideChannels = guideChannels,
+                    favoriteIds = favoriteChannelIds,
+                    remindedProgrammeIds = remindedProgrammeIds,
+                    nowMs = nowMs,
+                    horizontalScrollState = epgHorizontalScroll,
+                    selectedChannelId = heroGuideChannel?.channel?.id,
+                    onToggleFavorite = { ch ->
+                        val updated = favoriteChannelIds.toMutableSet()
+                        if (!updated.add(ch.id)) updated.remove(ch.id)
+                        favoriteChannelIds = updated
+                        prefs.edit().putStringSet("favorite_channel_ids", updated).apply()
+                    },
+                    onSelectChannel = { gCh ->
+                        featuredChannel = gCh.channel
+                        viewModel?.isLiveTvPlaying = true
+                        activePlayingChannel = gCh.channel
+                    },
+                    onSelectProgramme = { gCh, prog ->
+                        featuredChannel = gCh.channel
+                        val isLiveNow = nowMs in prog.startTimeMs until prog.endTimeMs
+                        if (isLiveNow) {
+                            viewModel?.isLiveTvPlaying = true
+                            activePlayingChannel = gCh.channel
+                        } else {
+                            selectedProgrammePair = gCh to prog
+                        }
+                    }
+                )
             } else {
-                // Unified 3-column Grid for all channels (no category headers)
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 80.dp),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 110.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -865,6 +1001,7 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
                         ChannelItemCard(
                             channel = channel,
                             onClick = {
+                                featuredChannel = channel
                                 viewModel?.isLiveTvPlaying = true
                                 activePlayingChannel = channel
                             }
@@ -874,7 +1011,29 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
             }
         }
 
-        // Select Country Dialog (Matching Screenshot 2)
+        // DStv Programme Info + Remind Me Bottom Sheet
+        val sheetPair = selectedProgrammePair
+        if (sheetPair != null) {
+            DStvProgrammeDetailSheet(
+                guideChannel = sheetPair.first,
+                programme = sheetPair.second,
+                nowMs = nowMs,
+                isReminded = sheetPair.second.id in remindedProgrammeIds,
+                onTuneChannel = {
+                    val ch = sheetPair.first.channel
+                    selectedProgrammePair = null
+                    featuredChannel = ch
+                    viewModel?.isLiveTvPlaying = true
+                    activePlayingChannel = ch
+                },
+                onToggleReminder = {
+                    toggleProgrammeReminder(sheetPair.first, sheetPair.second)
+                },
+                onDismiss = { selectedProgrammePair = null }
+            )
+        }
+
+        // Country Selector Dialog
         if (showCountryDialog) {
             SelectCountryDialog(
                 currentSelectedCode = selectedCountryCode,
@@ -883,6 +1042,10 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
                     selectedCountryCode = country.code
                     selectedCountryName = country.name
                     selectedCountryFlag = country.flag ?: "🌐"
+                    isAutoDetectedRegion = false
+                    appPrefs.iptvAutoDetectLocation = false
+                    appPrefs.iptvCountryIso = country.code.lowercase()
+                    appPrefs.iptvCountryName = country.name
                     prefs.edit()
                         .putString("selected_country_code", country.code)
                         .putString("selected_country_name", country.name)
@@ -894,7 +1057,7 @@ fun LiveTvScreen(viewModel: com.example.ui.viewmodel.MovieViewModel? = null) {
             )
         }
 
-        // Live Stream Player Dialog (Zero Timing / Scrub Bars)
+        // Fullscreen Live Stream Player Overlay
         AnimatedVisibility(
             visible = activePlayingChannel != null,
             enter = fadeIn(),
@@ -1201,9 +1364,9 @@ fun SelectCountryDialog(
                     val rawList = adapter.fromJson(body) ?: emptyList()
 
                     // Build list with exact requested names:
-                    // 'AnyFilm TV' for ISTV 1088+ catalog, 'India' for in.m3u, and 'India Geo-Locked' for Jio TV
+                    // 'DMXplay+ TV' for ISTV 1088+ catalog, 'India' for in.m3u, and 'India Geo-Locked' for Jio TV
                     val result = mutableListOf<CountryItem>()
-                    result.add(CountryItem(name = "AnyFilm TV", code = "AF", flag = "🎬"))
+                    result.add(CountryItem(name = "DMXplay+ TV", code = "AF", flag = "🎬"))
                     rawList.forEach { c ->
                         if (c.code.equals("IN", ignoreCase = true)) {
                             result.add(CountryItem(name = "India", code = "IN", flag = "🇮🇳"))
@@ -1212,7 +1375,7 @@ fun SelectCountryDialog(
                             result.add(c)
                         }
                     }
-                    // Sort other countries alphabetically, keeping AnyFilm TV pinned at the top
+                    // Sort other countries alphabetically, keeping DMXplay+ TV pinned at the top
                     val anyFilmItem = result.first { it.code == "AF" }
                     val othersSorted = result.filter { it.code != "AF" }.sortedBy { it.name }
                     listOf(anyFilmItem) + othersSorted
@@ -1292,8 +1455,8 @@ fun SelectCountryDialog(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isSelected) CinematicRed.copy(alpha = 0.15f) else Color.Transparent)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isSelected) OneUiBlue.copy(alpha = 0.18f) else Color.Transparent)
                                     .clickable { onSelectCountry(country) }
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1306,7 +1469,7 @@ fun SelectCountryDialog(
                                     if (country.code == "AF") {
                                         AsyncImage(
                                             model = appIcon ?: com.example.R.mipmap.ic_launcher_fg,
-                                            contentDescription = "AnyFilm TV",
+                                            contentDescription = "DMXplay+ TV",
                                             modifier = Modifier.size(24.dp).clip(CircleShape),
                                             contentScale = ContentScale.Crop
                                         )
@@ -1320,7 +1483,7 @@ fun SelectCountryDialog(
                                     Text(
                                         text = country.name,
                                         fontSize = 15.sp,
-                                        color = if (isSelected) CinematicRed else TextPrimary,
+                                        color = if (isSelected) OneUiCyan else TextPrimary,
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -1329,7 +1492,7 @@ fun SelectCountryDialog(
                                 Text(
                                     text = country.code,
                                     fontSize = 13.sp,
-                                    color = TextSecondary,
+                                    color = if (isSelected) OneUiCyan else TextSecondary,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
@@ -1346,7 +1509,7 @@ fun SelectCountryDialog(
                     TextButton(onClick = onDismiss) {
                         Text(
                             text = "Close",
-                            color = CinematicRed,
+                            color = OneUiCyan,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
                         )
@@ -1400,6 +1563,7 @@ fun UnifiedLiveTvPlayerDialog(
     var isResolving by remember { mutableStateOf(true) }
     var resolveError by remember { mutableStateOf<String?>(null) }
     var areControlsVisible by remember { mutableStateOf(true) }
+    var liveHudInteractionToken by remember { mutableStateOf(0L) }
     var isMuted by remember { mutableStateOf(false) }
     var isPlayingStream by remember { mutableStateOf(true) }
     var showChannelDrawer by remember { mutableStateOf(false) }
@@ -1504,10 +1668,10 @@ fun UnifiedLiveTvPlayerDialog(
         }
     }
 
-    // Auto-hide controls after 4.5s
-    LaunchedEffect(areControlsVisible, isPlayingStream, showChannelDrawer, showAudioDialog, isLocked) {
+    // Auto-hide controls after 2s of inactivity while playing
+    LaunchedEffect(areControlsVisible, isPlayingStream, showChannelDrawer, showAudioDialog, isLocked, liveHudInteractionToken) {
         if (areControlsVisible && isPlayingStream && !showChannelDrawer && !showAudioDialog && !isLocked) {
-            kotlinx.coroutines.delay(4500)
+            kotlinx.coroutines.delay(2000L)
             areControlsVisible = false
         }
     }
@@ -1949,10 +2113,13 @@ fun UnifiedLiveTvPlayerDialog(
                     .pointerInput(isLocked, prevChannel, nextChannel, isPlayingStream) {
                         detectTapGestures(
                             onTap = {
-                                if (isLocked) {
-                                    areControlsVisible = !areControlsVisible
+                                if (showChannelDrawer || areControlsVisible) {
+                                    showChannelDrawer = false
+                                    showAudioDialog = false
+                                    areControlsVisible = false
                                 } else {
-                                    areControlsVisible = !areControlsVisible
+                                    areControlsVisible = true
+                                    liveHudInteractionToken = System.currentTimeMillis()
                                 }
                             },
                             onDoubleTap = { tapOffset ->
@@ -2162,7 +2329,10 @@ fun UnifiedLiveTvPlayerDialog(
 
                                 // Quick Reload / Reconnect Stream Button
                                 IconButton(
-                                    onClick = { reloadCurrentStream() },
+                                    onClick = {
+                                        liveHudInteractionToken = System.currentTimeMillis()
+                                        reloadCurrentStream()
+                                    },
                                     modifier = Modifier
                                         .size(34.dp)
                                         .background(Color.Black.copy(alpha = 0.6f), CircleShape)
@@ -2181,6 +2351,7 @@ fun UnifiedLiveTvPlayerDialog(
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(Color.Black.copy(alpha = 0.6f))
                                         .clickable {
+                                            liveHudInteractionToken = System.currentTimeMillis()
                                             resizeMode = when (resizeMode) {
                                                 androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                                                 androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL
@@ -2205,6 +2376,7 @@ fun UnifiedLiveTvPlayerDialog(
                                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                                     IconButton(
                                         onClick = {
+                                            liveHudInteractionToken = System.currentTimeMillis()
                                             try {
                                                 val pipParams = android.app.PictureInPictureParams.Builder()
                                                     .setAspectRatio(android.util.Rational(16, 9))
@@ -2223,6 +2395,7 @@ fun UnifiedLiveTvPlayerDialog(
                                 // Lock Screen Controls Button
                                 IconButton(
                                     onClick = {
+                                        liveHudInteractionToken = System.currentTimeMillis()
                                         isLocked = true
                                         showChannelDrawer = false
                                         showAudioDialog = false
@@ -2237,6 +2410,7 @@ fun UnifiedLiveTvPlayerDialog(
                                 // Fullscreen / Landscape Rotation Button
                                 IconButton(
                                     onClick = {
+                                        liveHudInteractionToken = System.currentTimeMillis()
                                         isFullscreen = !isFullscreen
                                     },
                                     modifier = Modifier
@@ -2447,7 +2621,10 @@ fun UnifiedLiveTvPlayerDialog(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(6.dp))
                                                 .background(if (showChannelDrawer) CinematicRed else Color.Black.copy(alpha = 0.6f))
-                                                .clickable { showChannelDrawer = !showChannelDrawer }
+                                                .clickable {
+                                                    liveHudInteractionToken = System.currentTimeMillis()
+                                                    showChannelDrawer = !showChannelDrawer
+                                                }
                                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                                         ) {
                                             Text(
@@ -2462,6 +2639,7 @@ fun UnifiedLiveTvPlayerDialog(
                                     // Mute / Unmute Button
                                     IconButton(
                                         onClick = {
+                                            liveHudInteractionToken = System.currentTimeMillis()
                                             isMuted = !isMuted
                                             exoPlayer.volume = if (isMuted) 0f else 1f
                                         },

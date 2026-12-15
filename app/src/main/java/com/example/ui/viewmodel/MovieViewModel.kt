@@ -21,6 +21,16 @@ import com.example.data.network.MovieBoxRetrofitClient
 import com.example.data.network.CastleNetworkClient
 import com.example.data.preferences.PreferencesManager
 import com.example.data.repository.MovieRepository
+import com.example.data.firebase.CloudUserProfile
+import com.example.data.firebase.CloudWatchHistoryItem
+import com.example.data.firebase.CloudWatchlistItem
+import com.example.data.firebase.FirebaseSyncRepository
+import com.example.data.firebase.sanitizeFirestoreId
+import com.example.data.firebase.sanitizeProvider
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
@@ -46,7 +56,11 @@ data class ActiveDownload(
     val posterUrl: String = ""
 )
 
-class MovieViewModel(application: Application) : AndroidViewModel(application) {
+class MovieViewModel @JvmOverloads constructor(
+    application: Application,
+    private val firebaseSyncRepository: FirebaseSyncRepository? = null,
+    private val firebaseUserId: String? = null
+) : AndroidViewModel(application) {
     private val prefs = PreferencesManager(application)
     private val database = MovieDatabase.getDatabase(application)
     val repository = MovieRepository(
@@ -54,6 +68,18 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         database.movieDao(),
         prefs
     )
+
+    var cloudUserProfile by mutableStateOf<CloudUserProfile?>(null)
+        private set
+    var cloudSyncStatus by mutableStateOf(if (firebaseSyncRepository != null) "Syncing..." else "Local Only")
+        private set
+    var cloudSyncError by mutableStateOf<String?>(null)
+        private set
+
+    private var lastCloudHistoryWriteMs = 0L
+    private var lastCloudHistoryKey = ""
+    private var previousCloudHistoryIds = emptySet<String>()
+    private var hasSyncedInitialRoomWatchlist = false
 
     // Developer and Sandbox / Lockout State
     var isDeveloper by mutableStateOf(prefs.isDeveloper)
@@ -83,6 +109,27 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
     var notificationsRecommendationsEnabled by mutableStateOf(prefs.notificationsRecommendationsEnabled)
         private set
 
+    var notifyProgrammesEnabled by mutableStateOf(prefs.notifyProgrammesEnabled)
+        private set
+
+    var notifyUpcomingEnabled by mutableStateOf(prefs.notifyUpcomingEnabled)
+        private set
+
+    var iptvAutoDetectLocation by mutableStateOf(prefs.iptvAutoDetectLocation)
+        private set
+
+    var iptvCountryIso by mutableStateOf(prefs.iptvCountryIso)
+        private set
+
+    var iptvCountryName by mutableStateOf(prefs.iptvCountryName)
+        private set
+
+    var iptvCustomM3uUrl by mutableStateOf(prefs.iptvCustomM3uUrl)
+        private set
+
+    var iptvCustomXmltvUrl by mutableStateOf(prefs.iptvCustomXmltvUrl)
+        private set
+
     var detectedDeviceIso by mutableStateOf("IN")
         private set
 
@@ -100,6 +147,36 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
     fun setRecommendationNotificationsEnabled(enabled: Boolean) {
         prefs.notificationsRecommendationsEnabled = enabled
         notificationsRecommendationsEnabled = enabled
+    }
+
+    fun setProgrammeNotificationsEnabled(enabled: Boolean) {
+        prefs.notifyProgrammesEnabled = enabled
+        notifyProgrammesEnabled = enabled
+    }
+
+    fun setUpcomingNotificationsEnabled(enabled: Boolean) {
+        prefs.notifyUpcomingEnabled = enabled
+        notifyUpcomingEnabled = enabled
+    }
+
+    fun updateIptvPreferences(
+        autoDetect: Boolean = iptvAutoDetectLocation,
+        countryIso: String = iptvCountryIso,
+        countryName: String = iptvCountryName,
+        customM3uUrl: String = iptvCustomM3uUrl,
+        customXmltvUrl: String = iptvCustomXmltvUrl
+    ) {
+        prefs.iptvAutoDetectLocation = autoDetect
+        prefs.iptvCountryIso = countryIso
+        prefs.iptvCountryName = countryName
+        prefs.iptvCustomM3uUrl = customM3uUrl
+        prefs.iptvCustomXmltvUrl = customXmltvUrl
+        iptvAutoDetectLocation = autoDetect
+        iptvCountryIso = countryIso
+        iptvCountryName = countryName
+        iptvCustomM3uUrl = customM3uUrl
+        iptvCustomXmltvUrl = customXmltvUrl
+        liveTvReloadVersion++
     }
 
     fun setParallelDownloads(value: Int) {
@@ -200,6 +277,11 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
     fun setDefaultStreamQualityPref(quality: String) {
         defaultStreamQuality = quality
         prefs.defaultStreamQuality = quality
+        if (firebaseSyncRepository != null) {
+            viewModelScope.launch {
+                firebaseSyncRepository.updateUserProfilePreferences(defaultStreamQuality = quality)
+            }
+        }
     }
 
     fun setDefaultDownloadQualityPref(quality: String) {
@@ -272,6 +354,7 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
     var isPlaybackLoading by mutableStateOf(false)
     var mediaDurationMs by mutableStateOf(0L)
     var isLiveTvPlaying by mutableStateOf(false)
+    var isInlineDetailPlayback by mutableStateOf(false)
 
 
     // Data lists
@@ -312,16 +395,31 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
     private val _cloudFavoritesMovieBox = MutableStateFlow<List<FavoriteEntity>>(emptyList())
     private val _cloudFavoritesAniFam = MutableStateFlow<List<FavoriteEntity>>(emptyList())
     private val _cloudFavoritesCastle = MutableStateFlow<List<FavoriteEntity>>(emptyList())
+    private val _cloudFavoritesFirestore = MutableStateFlow<List<CloudWatchlistItem>>(emptyList())
+
+    private val providerCloudFavoritesFlow = combine(
+        _cloudFavoritesMovieBox,
+        _cloudFavoritesAniFam,
+        _cloudFavoritesCastle
+    ) { mbox, ani, castle ->
+        Triple(mbox, ani, castle)
+    }
+
+    private val localAndFirestoreFavoritesFlow = combine(
+        repository.favorites,
+        _cloudFavoritesFirestore
+    ) { localFavs, firestoreFavs ->
+        localFavs to firestoreFavs
+    }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val favoritesList: StateFlow<List<FavoriteEntity>> = combine(
         combine(snapshotFlow { isLoggedIn }, snapshotFlow { activeProvider }) { loggedIn, provider -> loggedIn to provider },
-        _cloudFavoritesMovieBox,
-        _cloudFavoritesAniFam,
-        _cloudFavoritesCastle,
-        repository.favorites
-    ) { (loggedIn, provider), cloudMbox, cloudAni, cloudCastle, localFavs ->
-        when (provider) {
+        providerCloudFavoritesFlow,
+        localAndFirestoreFavoritesFlow
+    ) { (loggedIn, provider), (cloudMbox, cloudAni, cloudCastle), (localFavs, firestoreItems) ->
+        val firestoreEntities = firestoreItems.map { it.toFavoriteEntity() }
+        val baseList = when (provider) {
             PreferencesManager.PROVIDER_CASTLE -> {
                 if (loggedIn) cloudCastle
                 else localFavs.filter { it.id.startsWith("castle_") }
@@ -337,6 +435,19 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
                 if (loggedIn) cloudMbox
                 else localFavs.filter { !it.id.startsWith("anifam_") && !it.id.startsWith("castle_") && !it.id.startsWith("mxplayer_") }
             }
+        }
+        val firestoreForProvider = when (provider) {
+            PreferencesManager.PROVIDER_CASTLE -> firestoreEntities.filter { it.id.startsWith("castle_") }
+            PreferencesManager.PROVIDER_ANIFAM -> firestoreEntities.filter { it.id.startsWith("anifam_") }
+            PreferencesManager.PROVIDER_MXPLAYER -> firestoreEntities.filter { it.id.startsWith("mxplayer_") }
+            else -> firestoreEntities.filter { !it.id.startsWith("anifam_") && !it.id.startsWith("castle_") && !it.id.startsWith("mxplayer_") }
+        }
+        if (firebaseSyncRepository != null) {
+            (firestoreForProvider + baseList).distinctBy {
+                it.id.removePrefix("moviebox_").removePrefix("anifam_").removePrefix("castle_").removePrefix("mxplayer_").removePrefix("tmdb_")
+            }
+        } else {
+            baseList
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -679,6 +790,119 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
     private val inAppDownloadJobs = java.util.concurrent.ConcurrentHashMap<Long, kotlinx.coroutines.Job>()
     var isDownloadScanLoaded by mutableStateOf(false)
     var playingDownloadedFile by mutableStateOf<java.io.File?>(null)
+    var playingDownloadedUri by mutableStateOf<Pair<String, String>?>(null)
+    var pendingLiveChannelId by mutableStateOf<String?>(null)
+    var pendingNavTabRequest by mutableStateOf<String?>(null)
+    var liveTvReloadVersion by mutableStateOf(0)
+
+    // Reminders, Upcoming Releases & TikTok-style Recommendation Engine Flows
+    val allRemindersFlow: Flow<List<com.example.data.local.ScheduledReminderEntity>> = database.movieDao().getAllReminders()
+    val recentInteractionsFlow: Flow<List<com.example.data.local.UserInteractionEntity>> = database.movieDao().getRecentInteractions()
+    var upcomingReleases by mutableStateOf<List<MovieSubject>>(emptyList())
+        private set
+    private val loggedCompletionKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    fun isReminderSetFlow(reminderId: String): Flow<Boolean> = database.movieDao().isReminderSet(reminderId)
+
+    fun loadUpcomingReleases() {
+        if (upcomingReleases.isNotEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val movies = com.example.data.network.TmdbOttService.discoverUpcoming(isTv = false)
+                val series = com.example.data.network.TmdbOttService.discoverUpcoming(isTv = true)
+                val merged = (movies.take(10) + series.take(10)).distinctBy { it.id }
+                withContext(Dispatchers.Main) {
+                    upcomingReleases = merged
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun toggleSubjectReminder(
+        context: android.content.Context,
+        subject: MovieSubject,
+        triggerAtMs: Long? = null,
+        onToggled: ((Boolean) -> Unit)? = null
+    ) {
+        val remId = "subj_${subject.id}"
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = database.movieDao().getReminderById(remId)
+            if (existing != null) {
+                com.example.util.ReminderScheduler.cancelReminder(context, remId)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Reminder removed for ${subject.name}", Toast.LENGTH_SHORT).show()
+                    onToggled?.invoke(false)
+                }
+            } else {
+                val targetMs = triggerAtMs ?: (System.currentTimeMillis() + 24L * 3600 * 1000L)
+                val type = if (subject.isTvShow) "TRACKED_SERIES" else "UPCOMING_MOVIE"
+                val subtitle = if (subject.isTvShow) {
+                    "Tracking new episodes • Tap to check ${subject.name}"
+                } else {
+                    "Release alert${subject.year?.let { " ($it)" } ?: ""} • Ready on DMXplay+"
+                }
+                val entity = com.example.data.local.ScheduledReminderEntity(
+                    id = remId,
+                    reminderType = type,
+                    title = subject.name,
+                    subtitle = subtitle,
+                    posterOrLogoUrl = subject.poster,
+                    triggerAtMs = targetMs,
+                    subjectId = subject.id,
+                    provider = activeProvider,
+                    isTvShow = subject.isTvShow
+                )
+                com.example.util.ReminderScheduler.scheduleReminder(context, entity)
+                logInteraction(subject, com.example.recommend.RecommendationEngine.ACTION_REMIND)
+                withContext(Dispatchers.Main) {
+                    val msg = if (subject.isTvShow) {
+                        "Tracking new episodes & reminder set for ${subject.name}"
+                    } else {
+                        "Reminder set for ${subject.name}"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    onToggled?.invoke(true)
+                }
+            }
+        }
+    }
+
+    fun cancelReminderById(context: android.content.Context, reminderId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            com.example.util.ReminderScheduler.cancelReminder(context, reminderId)
+        }
+    }
+
+    fun logInteraction(
+        subject: MovieSubject,
+        interactionType: String,
+        actorName: String? = null
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                var genreIds = com.example.recommend.RecommendationEngine.resolveGenreIds(subject)
+                if (genreIds.isEmpty() && subject.name.isNotBlank()) {
+                    genreIds = com.example.data.network.TmdbOttService.fetchTitleMetadata(subject.name, subject.isTvShow).first
+                }
+                val mediaType = when {
+                    subject.id.startsWith("anifam_") -> "ANIME"
+                    subject.isTvShow -> "SERIES"
+                    else -> "MOVIE"
+                }
+                val entity = com.example.data.local.UserInteractionEntity(
+                    id = "${subject.id}_${interactionType}_${System.currentTimeMillis()}",
+                    subjectId = subject.id,
+                    title = subject.name,
+                    mediaType = mediaType,
+                    genreIdsCsv = genreIds.joinToString(","),
+                    actorIdsCsv = actorName?.trim() ?: "",
+                    signalType = interactionType,
+                    weight = com.example.recommend.RecommendationEngine.weightForAction(interactionType)
+                )
+                database.movieDao().insertInteraction(entity)
+            } catch (_: Exception) {}
+        }
+    }
 
     // App In-App Update State
     data class AppUpdateInfo(
@@ -694,6 +918,73 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
     var isDownloadingUpdate by mutableStateOf(false)
     var updateDownloadProgress by mutableStateOf(0)
     var updateStatusMessage by mutableStateOf("")
+
+    // Actor Bio & Filmography State
+    sealed interface ActorUiState {
+        data object Idle : ActorUiState
+        data object Loading : ActorUiState
+        data class Success(val profile: com.example.data.network.TmdbOttService.ActorProfile) : ActorUiState
+        data class Error(val message: String) : ActorUiState
+    }
+
+    var actorUiState by mutableStateOf<ActorUiState>(ActorUiState.Idle)
+        private set
+    var selectedActorName by mutableStateOf<String?>(null)
+        private set
+    var selectedActorAvatarHint by mutableStateOf("")
+        private set
+    var showActorFilmographyFull by mutableStateOf(false)
+    var popularActors by mutableStateOf<List<com.example.data.network.TmdbOttService.ActorSummary>>(emptyList())
+        private set
+    var isLoadingPopularActors by mutableStateOf(false)
+        private set
+
+    fun loadPopularActorsIfNeeded() {
+        if (popularActors.isNotEmpty() || isLoadingPopularActors) return
+        isLoadingPopularActors = true
+        viewModelScope.launch {
+            try {
+                popularActors = com.example.data.network.TmdbOttService.getPopularActors()
+            } catch (_: Exception) {
+            } finally {
+                isLoadingPopularActors = false
+            }
+        }
+    }
+
+    fun openActorProfile(
+        actorName: String,
+        personId: Long? = null,
+        avatarHint: String = ""
+    ) {
+        val clean = actorName.trim()
+        if (clean.isEmpty() && (personId == null || personId <= 0L)) return
+        selectedActorName = clean.ifEmpty { "Actor" }
+        selectedActorAvatarHint = avatarHint
+        showActorFilmographyFull = false
+        actorUiState = ActorUiState.Loading
+        selectedSubject?.let { subj ->
+            logInteraction(subj, com.example.recommend.RecommendationEngine.ACTION_ACTOR_TAP, actorName = clean)
+        }
+        viewModelScope.launch {
+            val profile = com.example.data.network.TmdbOttService.fetchActorProfile(
+                actorName = clean,
+                personIdHint = personId,
+                avatarHint = avatarHint
+            )
+            actorUiState = if (profile != null) {
+                ActorUiState.Success(profile)
+            } else {
+                ActorUiState.Error("Biography and filmography unavailable for $clean right now.")
+            }
+        }
+    }
+
+    fun closeActorProfile() {
+        showActorFilmographyFull = false
+        selectedActorName = null
+        actorUiState = ActorUiState.Idle
+    }
 
     init {
         com.example.data.network.MxPlayerNetworkClient.init(application)
@@ -735,6 +1026,257 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         checkForUpdates(isManualCheck = false)
         fetchRemoteAdConfig()
         scheduleBackgroundNotifications()
+        initFirestoreSync()
+    }
+
+    private fun initFirestoreSync() {
+        val repo = firebaseSyncRepository ?: return
+        val uid = firebaseUserId?.takeIf { it.isNotBlank() } ?: return
+        val authUser = Firebase.auth.currentUser
+
+        viewModelScope.launch {
+            val initResult = repo.ensureUserProfile(
+                displayName = authUser?.displayName ?: "DMXplay+ User",
+                email = authUser?.email,
+                photoUrl = authUser?.photoUrl?.toString(),
+                activeProvider = activeProvider,
+                defaultStreamQuality = defaultStreamQuality,
+                localIso = customCountryIso
+            )
+            if (initResult.isFailure) {
+                cloudSyncError = initResult.exceptionOrNull()?.localizedMessage ?: "Cloud profile initialization failed"
+            }
+        }
+
+        viewModelScope.launch {
+            repo.observeUserProfile(uid)
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val root = firestoreError ?: error
+                    cloudSyncError = root.localizedMessage ?: "Profile sync interrupted"
+                    cloudSyncStatus = "Sync Warning"
+                }
+                .collect { profile ->
+                    cloudUserProfile = profile
+                    cloudSyncError = null
+                    cloudSyncStatus = "Cloud Sync Active"
+                }
+        }
+
+        viewModelScope.launch {
+            repo.observeWatchlist(uid)
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val root = firestoreError ?: error
+                    cloudSyncError = root.localizedMessage ?: "Watchlist sync interrupted"
+                    cloudSyncStatus = "Sync Warning"
+                }
+                .collect { cloudItems ->
+                    _cloudFavoritesFirestore.value = cloudItems
+                    cloudSyncError = null
+                    cloudSyncStatus = "Cloud Sync Active"
+                    if (!hasSyncedInitialRoomWatchlist) {
+                        hasSyncedInitialRoomWatchlist = true
+                        try {
+                            val existingLocal = repository.favorites.first()
+                            val cloudSubjectSet = cloudItems.map {
+                                it.subjectId.removePrefix("anifam_").removePrefix("moviebox_").removePrefix("castle_").removePrefix("mxplayer_").removePrefix("tmdb_")
+                            }.toSet()
+                            existingLocal.forEach { fav ->
+                                val prov = when {
+                                    fav.id.startsWith("anifam_") -> "anifam"
+                                    fav.id.startsWith("castle_") -> "castle"
+                                    fav.id.startsWith("mxplayer_") -> "mxplayer"
+                                    fav.id.startsWith("tmdb_") -> "tmdb"
+                                    else -> "moviebox"
+                                }
+                                val clean = fav.id.removePrefix("anifam_").removePrefix("moviebox_").removePrefix("castle_").removePrefix("mxplayer_").removePrefix("tmdb_")
+                                if (!cloudSubjectSet.contains(clean) && clean.isNotBlank()) {
+                                    val docId = sanitizeFirestoreId("${prov}_${clean}")
+                                    repo.upsertWatchlistItem(
+                                        docId,
+                                        CloudWatchlistItem(
+                                            id = docId,
+                                            subjectId = clean,
+                                            provider = prov,
+                                            name = fav.name,
+                                            poster = fav.poster,
+                                            isTvShow = fav.isTvShow,
+                                            rating = fav.rating,
+                                            year = fav.year
+                                        )
+                                    )
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+        }
+
+        viewModelScope.launch {
+            repo.observeWatchHistory(uid)
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val root = firestoreError ?: error
+                    cloudSyncError = root.localizedMessage ?: "History sync interrupted"
+                    cloudSyncStatus = "Sync Warning"
+                }
+                .collect { cloudHistory ->
+                    cloudSyncError = null
+                    cloudSyncStatus = "Cloud Sync Active"
+                    val currentIds = cloudHistory.map { it.id }.filter { it.isNotBlank() }.toSet()
+                    val removedIds = previousCloudHistoryIds - currentIds
+                    previousCloudHistoryIds = currentIds
+
+                    for (removedId in removedIds) {
+                        try {
+                            repository.deleteHistory(removedId)
+                        } catch (_: Exception) {}
+                    }
+
+                    val localMap = try {
+                        repository.getAllHistoryDirect().associateBy { it.id }
+                    } catch (_: Exception) { emptyMap() }
+
+                    for (item in cloudHistory) {
+                        val entity = item.toHistoryEntity()
+                        val localExisting = localMap[entity.id]
+                        if (localExisting == null || entity.timestamp > localExisting.timestamp + 1000L || entity.seeTime > localExisting.seeTime) {
+                            try {
+                                repository.insertHistory(entity)
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+        }
+    }
+
+    fun updateCloudDisplayName(newName: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
+        val clean = newName.trim().take(80)
+        if (clean.isEmpty()) {
+            onError("Display name cannot be empty")
+            return
+        }
+        viewModelScope.launch {
+            val repo = firebaseSyncRepository
+            if (repo == null) {
+                onError("Cloud sync is not active")
+                return@launch
+            }
+            val result = repo.updateUserProfilePreferences(displayName = clean)
+            if (result.isSuccess) {
+                try {
+                    val req = com.google.firebase.auth.UserProfileChangeRequest.Builder()
+                        .setDisplayName(clean)
+                        .build()
+                    Firebase.auth.currentUser?.updateProfile(req)
+                } catch (_: Exception) {}
+                onSuccess()
+            } else {
+                onError(result.exceptionOrNull()?.localizedMessage ?: "Failed to update display name")
+            }
+        }
+    }
+
+    fun signOutFirebaseSession(
+        credentialManager: androidx.credentials.CredentialManager,
+        onComplete: () -> Unit = {}
+    ) {
+        logoutUser {
+            com.example.ui.auth.signOutFromFirebase(
+                credentialManager = credentialManager,
+                scope = viewModelScope,
+                onSignOutComplete = onComplete
+            )
+        }
+    }
+
+    fun syncWebWatchlistBridge(
+        subjectId: String,
+        provider: String,
+        name: String,
+        poster: String,
+        isTvShow: Boolean,
+        rating: String?,
+        year: String?,
+        add: Boolean
+    ) {
+        val repo = firebaseSyncRepository ?: return
+        val cleanProvider = sanitizeProvider(provider, allowTmdb = true)
+        val cleanId = subjectId.removePrefix("anifam_").removePrefix("moviebox_").removePrefix("castle_").removePrefix("mxplayer_").removePrefix("tmdb_")
+        if (cleanId.isBlank()) return
+        val docId = sanitizeFirestoreId("${cleanProvider}_${cleanId}")
+        viewModelScope.launch {
+            if (add) {
+                repo.upsertWatchlistItem(
+                    docId,
+                    CloudWatchlistItem(
+                        id = docId,
+                        subjectId = cleanId,
+                        provider = cleanProvider,
+                        name = name,
+                        poster = poster,
+                        isTvShow = isTvShow,
+                        rating = rating,
+                        year = year
+                    )
+                )
+            } else {
+                val matchingIds = _cloudFavoritesFirestore.value
+                    .filter {
+                        val c = it.subjectId.removePrefix("anifam_").removePrefix("moviebox_").removePrefix("castle_").removePrefix("mxplayer_").removePrefix("tmdb_")
+                        c == cleanId || it.id == docId
+                    }
+                    .map { it.id }
+                    .ifEmpty { listOf(docId) }
+                matchingIds.forEach { repo.removeWatchlistItem(it) }
+            }
+        }
+    }
+
+    fun syncWebHistoryBridge(
+        subjectId: String,
+        provider: String,
+        name: String,
+        poster: String,
+        isTvShow: Boolean,
+        season: Int,
+        episode: Int,
+        seeTimeMs: Long,
+        totalTimeMs: Long
+    ) {
+        val repo = firebaseSyncRepository ?: return
+        val cleanProvider = sanitizeProvider(provider, allowTmdb = true)
+        val cleanId = subjectId.removePrefix("anifam_").removePrefix("moviebox_").removePrefix("castle_").removePrefix("mxplayer_").removePrefix("tmdb_")
+        if (cleanId.isBlank()) return
+        val rawHistoryId = if (isTvShow) "${cleanProvider}_${cleanId}_S${season}_E${episode}" else "${cleanProvider}_${cleanId}"
+        val safeId = sanitizeFirestoreId(rawHistoryId)
+        viewModelScope.launch {
+            repo.upsertHistoryItem(
+                safeId,
+                CloudWatchHistoryItem(
+                    id = safeId,
+                    subjectId = cleanId,
+                    provider = cleanProvider,
+                    name = name,
+                    poster = poster,
+                    isTvShow = isTvShow,
+                    season = season.toLong(),
+                    episode = episode.toLong(),
+                    seeTime = seeTimeMs.coerceAtLeast(0L),
+                    totalTime = totalTimeMs.coerceAtLeast(0L)
+                )
+            )
+        }
     }
 
     private fun scheduleBackgroundNotifications() {
@@ -753,6 +1295,13 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         if (intent.getBooleanExtra(com.example.util.AppNotificationHelper.EXTRA_OPEN_UPDATE, false)) {
             intent.removeExtra(com.example.util.AppNotificationHelper.EXTRA_OPEN_UPDATE)
             checkForUpdates(isManualCheck = true)
+            return
+        }
+        val liveChannelId = intent.getStringExtra(com.example.util.AppNotificationHelper.EXTRA_LIVE_CHANNEL_ID)
+        if (!liveChannelId.isNullOrBlank()) {
+            intent.removeExtra(com.example.util.AppNotificationHelper.EXTRA_LIVE_CHANNEL_ID)
+            pendingLiveChannelId = liveChannelId
+            pendingNavTabRequest = "livetv"
             return
         }
         val subjectId = intent.getStringExtra(com.example.util.AppNotificationHelper.EXTRA_SUBJECT_ID) ?: return
@@ -779,64 +1328,106 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             if (isManualCheck) isCheckingUpdate = true
             try {
-                // Endpoints: jsDelivr CDN first for speed & reliability, raw GitHub as fallback
-                val endpoints = listOf(
-                    String(android.util.Base64.decode("aHR0cHM6Ly9jZG4uanNkZWxpdnIubmV0L2doL3NvbG8xMjM0NTY4OS9BbnlGaWxtQG1haW4vdmVyc2lvbi5qc29u", android.util.Base64.DEFAULT), Charsets.UTF_8).trim(),
-                    String(android.util.Base64.decode("aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL3NvbG8xMjM0NTY4OS9BbnlGaWxtL21haW4vdmVyc2lvbi5qc29u", android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
-                )
-
                 val client = okhttp3.OkHttpClient.Builder()
                     .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
                     .build()
 
-                var bodyString: String? = null
-                for (targetUrl in endpoints) {
-                    try {
-                        val finalUrl = if (targetUrl.contains("jsdelivr")) "$targetUrl?t=${System.currentTimeMillis()}" else targetUrl
-                        val request = okhttp3.Request.Builder()
-                            .url(finalUrl)
-                            .header("User-Agent", "AnyFilmApp")
-                            .header("Cache-Control", "no-cache")
-                            .build()
+                val currentVersionCode = try {
+                    val pInfo = getApplication<Application>().packageManager.getPackageInfo(getApplication<Application>().packageName, 0)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pInfo.longVersionCode.toInt() else pInfo.versionCode
+                } catch (_: Exception) { 2 }
 
-                        val response = client.newCall(request).execute()
-                        if (response.isSuccessful) {
-                            bodyString = response.body?.string()
-                            if (!bodyString.isNullOrBlank()) break
+                val currentVersionName = try {
+                    getApplication<Application>().packageManager.getPackageInfo(getApplication<Application>().packageName, 0).versionName ?: "2.0"
+                } catch (_: Exception) { "2.0" }
+
+                var remoteVersionName = ""
+                var remoteVersionCode = 0
+                var forceUpdate = false
+                var changelog = ""
+                var downloadUrl = ""
+
+                // 1. Check GitHub Releases API (DonMcKendiez/AnyFilm) first
+                try {
+                    val ghReq = okhttp3.Request.Builder()
+                        .url("https://api.github.com/repos/DonMcKendiez/AnyFilm/releases/latest")
+                        .header("Accept", "application/vnd.github+json")
+                        .header("User-Agent", "DMXplayPlusApp")
+                        .build()
+                    client.newCall(ghReq).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val raw = resp.body?.string()
+                            if (!raw.isNullOrBlank()) {
+                                val ghJson = org.json.JSONObject(raw)
+                                val tag = ghJson.optString("tag_name", "").trim()
+                                remoteVersionName = tag.removePrefix("v").removePrefix("V").trim()
+                                changelog = ghJson.optString("body", "").trim()
+                                remoteVersionCode = remoteVersionName.filter { it.isDigit() }.toIntOrNull() ?: 0
+                                val assets = ghJson.optJSONArray("assets")
+                                if (assets != null) {
+                                    for (i in 0 until assets.length()) {
+                                        val asset = assets.getJSONObject(i)
+                                        val dl = asset.optString("browser_download_url", "")
+                                        if (dl.endsWith(".apk", ignoreCase = true)) {
+                                            downloadUrl = dl
+                                            break
+                                        }
+                                    }
+                                }
+                                if (downloadUrl.isBlank()) {
+                                    downloadUrl = ghJson.optString("html_url", "").trim()
+                                }
+                            }
                         }
-                    } catch (_: Exception) {
-                        // Fallback to next candidate endpoint
+                    }
+                } catch (_: Exception) {}
+
+                // 2. Fallback to jsDelivr / GitHub raw version.json if GitHub Releases returned nothing
+                if (downloadUrl.isBlank()) {
+                    val endpoints = listOf(
+                        String(android.util.Base64.decode("aHR0cHM6Ly9jZG4uanNkZWxpdnIubmV0L2doL3NvbG8xMjM0NTY4OS9BbnlGaWxtQG1haW4vdmVyc2lvbi5qc29u", android.util.Base64.DEFAULT), Charsets.UTF_8).trim(),
+                        String(android.util.Base64.decode("aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL3NvbG8xMjM0NTY4OS9BbnlGaWxtL21haW4vdmVyc2lvbi5qc29u", android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
+                    )
+
+                    var bodyString: String? = null
+                    for (targetUrl in endpoints) {
+                        try {
+                            val finalUrl = if (targetUrl.contains("jsdelivr")) "$targetUrl?t=${System.currentTimeMillis()}" else targetUrl
+                            val request = okhttp3.Request.Builder()
+                                .url(finalUrl)
+                                .header("User-Agent", "DMXplayPlusApp")
+                                .header("Cache-Control", "no-cache")
+                                .build()
+
+                            val response = client.newCall(request).execute()
+                            if (response.isSuccessful) {
+                                bodyString = response.body?.string()
+                                if (!bodyString.isNullOrBlank()) break
+                            }
+                        } catch (_: Exception) {}
+                    }
+
+                    if (!bodyString.isNullOrBlank()) {
+                        val json = org.json.JSONObject(bodyString)
+                        remoteVersionName = json.optString("versionName", "").trim()
+                        remoteVersionCode = json.optInt("versionCode", 0)
+                        forceUpdate = json.optBoolean("forceUpdate", false)
+                        changelog = json.optString("changelog", "").trim()
+                        downloadUrl = json.optString("downloadUrl", "").trim()
                     }
                 }
 
-                if (!bodyString.isNullOrBlank()) {
-                    val json = org.json.JSONObject(bodyString)
+                if (downloadUrl.isNotBlank()) {
+                    val hasNewerVersion = isVersionGreater(remoteVersionName, currentVersionName) ||
+                        (remoteVersionCode > currentVersionCode && remoteVersionName.isBlank())
 
-                    val remoteVersionName = json.optString("versionName", "").trim()
-                    val remoteVersionCode = json.optInt("versionCode", 0)
-                    val forceUpdate = json.optBoolean("forceUpdate", false)
-                    val changelog = json.optString("changelog", "").trim()
-                    val downloadUrl = json.optString("downloadUrl", "").trim()
-
-                    val currentVersionCode = try {
-                        val pInfo = getApplication<Application>().packageManager.getPackageInfo(getApplication<Application>().packageName, 0)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pInfo.longVersionCode.toInt() else pInfo.versionCode
-                    } catch (e: Exception) { 2 }
-
-                    val currentVersionName = try {
-                        getApplication<Application>().packageManager.getPackageInfo(getApplication<Application>().packageName, 0).versionName ?: "2.0"
-                    } catch (e: Exception) { "2.0" }
-
-                    val hasNewerVersion = (remoteVersionCode > currentVersionCode) || isVersionGreater(remoteVersionName, currentVersionName)
-
-                    if (hasNewerVersion && downloadUrl.isNotEmpty()) {
+                    if (hasNewerVersion) {
                         val prefsManager = android.preference.PreferenceManager.getDefaultSharedPreferences(getApplication<Application>())
                         val lastDismissedMillis = prefsManager.getLong("last_update_dismissed_timestamp", 0L)
-                        val fiveDaysMillis = 5L * 24 * 60 * 60 * 1000 // 5 days cooldown
+                        val fiveDaysMillis = 5L * 24 * 60 * 60 * 1000
                         val isCooldownPassed = (System.currentTimeMillis() - lastDismissedMillis) >= fiveDaysMillis
 
-                        // Force updates always show; optional updates obey the 5-day cooldown unless manually checked from settings
                         if (forceUpdate || isManualCheck || isCooldownPassed) {
                             withContext(Dispatchers.Main) {
                                 availableUpdateInfo = AppUpdateInfo(
@@ -908,7 +1499,7 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
 
                 val request = okhttp3.Request.Builder()
                     .url(downloadUrl)
-                    .header("User-Agent", "AnyFilmApp")
+                    .header("User-Agent", "DMXplayPlusApp")
                     .build()
 
                 val response = client.newCall(request).execute()
@@ -1023,18 +1614,14 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val app = getApplication<android.app.Application>()
-                val candidateDirs = listOfNotNull(
-                    java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MOVIES), "AnyFilm"),
-                    app.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES)?.let { java.io.File(it, "AnyFilm") },
-                    java.io.File(app.filesDir, "AnyFilm"),
-                    java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MOVIES), "Genga World")
-                )
+                val candidateDirs = com.example.tools.DownloadStorageHelper.candidateVideoDirectories(app)
+                val vidExts = setOf("mp4", "mkv", "webm")
                 val files = candidateDirs
                     .filter { it.exists() && it.isDirectory }
                     .flatMap { dir ->
                         dir.walkTopDown()
                             .maxDepth(4)
-                            .filter { it.isFile && it.extension.equals("mp4", ignoreCase = true) }
+                            .filter { it.isFile && it.extension.lowercase() in vidExts }
                             .toList()
                     }
                     .distinctBy { it.absolutePath }
@@ -1089,6 +1676,11 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         loadSearchSuggestions()
         checkUserSession()
         refreshWatchlist()
+        if (firebaseSyncRepository != null) {
+            viewModelScope.launch {
+                firebaseSyncRepository.updateUserProfilePreferences(activeProvider = provider)
+            }
+        }
     }
 
     fun loadAniFamGenres() {
@@ -1881,6 +2473,12 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         customMcc = mcc
         customCountryIso = iso
 
+        if (firebaseSyncRepository != null) {
+            viewModelScope.launch {
+                firebaseSyncRepository.updateUserProfilePreferences(localIso = iso)
+            }
+        }
+
         // Instantly display cached data for the selected region (0ms switch)
         val currentTab = selectedCategoryTab
         val cachedCat = repository.getCachedCategoryList(currentTab)
@@ -2360,6 +2958,7 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         maxSeasonLimitConstraint = parseMaxSeasonFromName(subject.name)
         currentEpisode = null
         playInfo = null
+        isInlineDetailPlayback = false
         detailRecommendations = emptyList()
         episodesList = emptyList()
         seasonsList = emptyList()
@@ -2492,9 +3091,10 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectEpisode(episode: Episode) {
+    fun selectEpisode(episode: Episode, inline: Boolean = false) {
         val subject = selectedSubject ?: return
         isPlaying = false
+        isInlineDetailPlayback = inline
         isPlaybackLoading = true
         // Immediately reset playbackProgressMs so player never bleeds old episode position into new episode
         playbackProgressMs = 0L
@@ -2556,43 +3156,11 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun getDownloadStorageDir(context: android.content.Context): java.io.File {
-        // 1. Try public external Movies/AnyFilm if writable (for older Android or when permitted)
-        try {
-            val pubBase = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MOVIES)
-            val pubDir = java.io.File(pubBase, "AnyFilm")
-            if (pubDir.exists() || pubDir.mkdirs()) {
-                val test = java.io.File(pubDir, ".test_${System.currentTimeMillis()}")
-                if (test.createNewFile()) {
-                    test.delete()
-                    return pubDir
-                }
-            }
-        } catch (_: Throwable) {}
-
-        // 2. App-specific external Movies/AnyFilm (Always 100% permitted without permissions on Android 10-15)
-        try {
-            val appExt = context.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES)
-            if (appExt != null) {
-                val appDir = java.io.File(appExt, "AnyFilm")
-                if (appDir.exists() || appDir.mkdirs()) {
-                    return appDir
-                }
-            }
-        } catch (_: Throwable) {}
-
-        // 3. Fallback to app internal files dir
-        val internalDir = java.io.File(context.filesDir, "AnyFilm")
-        if (!internalDir.exists()) internalDir.mkdirs()
-        return internalDir
+        return com.example.tools.DownloadStorageHelper.resolveDownloadsBaseDir(context)
     }
 
     fun getEpisodeStorageDir(context: android.content.Context, safeShowName: String, safeEpisodeName: String): java.io.File {
-        val baseDir = getDownloadStorageDir(context)
-        val showDir = java.io.File(baseDir, safeShowName)
-        if (!showDir.exists()) showDir.mkdirs()
-        val epDir = java.io.File(showDir, safeEpisodeName)
-        if (!epDir.exists()) epDir.mkdirs()
-        return epDir
+        return com.example.tools.DownloadStorageHelper.resolveSeriesDir(context, safeShowName)
     }
 
     fun downloadShowPosterOnce(safeShowName: String, posterUrl: String, showDir: java.io.File) {
@@ -2730,20 +3298,26 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun resolveBestSubtitles(
+    private suspend fun resolveBestSubtitles(
         subject: MovieSubject,
         seasonNumber: Int = 0,
         episodeNumber: Int = 0,
         primarySubs: List<com.example.data.model.SubtitleItem>
     ): List<com.example.data.model.SubtitleItem> {
-        if (primarySubs.isNotEmpty()) return primarySubs
-        if (playInfo?.subTitleList?.isNotEmpty() == true) {
-            val currentEp = currentEpisode
-            if (currentEp == null || (currentEp.seasonNumber == seasonNumber && currentEp.episodeNumber == episodeNumber)) {
-                return playInfo!!.subTitleList
-            }
+        val baseSubs = when {
+            primarySubs.isNotEmpty() -> primarySubs
+            playInfo?.subTitleList?.isNotEmpty() == true &&
+                (currentEpisode == null || (currentEpisode?.seasonNumber == seasonNumber && currentEpisode?.episodeNumber == episodeNumber)) ->
+                playInfo!!.subTitleList
+            else -> emptyList()
         }
-        return emptyList()
+        return com.example.tools.SubtitleCacheManager.fetchOfflineFallbackSubtitles(
+            title = subject.name,
+            isMovie = !subject.isTvShow,
+            season = if (subject.isTvShow) seasonNumber else null,
+            episode = if (subject.isTvShow) episodeNumber else null,
+            existingSubs = baseSubs
+        )
     }
 
     fun downloadMovieDirect(
@@ -2845,7 +3419,8 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         cookies: String = "",
         subtitles: List<com.example.data.model.SubtitleItem> = emptyList()
     ) {
-        val cleanTitle = safeTitle.replace(Regex("[^a-zA-Z0-9.-]"), "_")
+        val cleanTitle = com.example.tools.DownloadStorageHelper.sanitizeFileName(safeTitle)
+        val isSeriesDownload = subject.isTvShow || Regex("(?i)S\\d+\\s*E\\d+").containsMatchIn(safeTitle)
         val isAniFamStream = isAniFam ||
                 streamUrl.contains("zokoanime", ignoreCase = true) ||
                 streamUrl.contains("dramahot", ignoreCase = true) ||
@@ -2859,12 +3434,27 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         if (streamUrl.contains(".m3u8", ignoreCase = true) || isAniFamStream) {
             startHlsDownload(context, subject, cleanTitle, streamUrl, cookies, subtitles)
         } else {
-            val safeShowName = subject.name.trim().replace(Regex("[^a-zA-Z0-9.-]"), "_")
-            val epDir = getEpisodeStorageDir(context, safeShowName, cleanTitle)
-            downloadAllSubtitles(epDir, cleanTitle, subtitles)
+            val seriesFolderName = if (isSeriesDownload) {
+                com.example.tools.DownloadStorageHelper.sanitizeFolderName(subject.name, "Series")
+            } else null
+            val targetDir = if (seriesFolderName != null) {
+                com.example.tools.DownloadStorageHelper.resolveSeriesDir(context, seriesFolderName)
+            } else {
+                com.example.tools.DownloadStorageHelper.resolveDownloadsBaseDir(context)
+            }
+            if (seriesFolderName != null) {
+                downloadShowPosterOnce(seriesFolderName, subject.poster, targetDir)
+            }
+            downloadAllSubtitles(targetDir, cleanTitle, subtitles)
             val downloadId = com.example.ui.screens.downloadVideo(
-                context, streamUrl, cleanTitle, subject.poster, showToast = false,
-                safeShowPrefixOverride = safeShowName, subtitles = subtitles
+                context = context,
+                url = streamUrl,
+                title = cleanTitle,
+                posterUrl = subject.poster,
+                showToast = false,
+                safeShowPrefixOverride = seriesFolderName,
+                subtitles = subtitles,
+                isTvShow = isSeriesDownload
             )
             if (downloadId > 0L) {
                 val immediateItem = ActiveDownload(
@@ -2891,24 +3481,28 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         subtitles: List<com.example.data.model.SubtitleItem> = emptyList()
     ) {
         val downloadId = System.currentTimeMillis()
-        val safeShowName = subject.name.trim().replace(Regex("[^a-zA-Z0-9.-]"), "_")
-        val cleanTitle = safeTitle.replace(Regex("[^a-zA-Z0-9.-]"), "_")
+        val isSeriesDownload = subject.isTvShow || Regex("(?i)S\\d+\\s*E\\d+").containsMatchIn(safeTitle)
+        val seriesFolderName = if (isSeriesDownload) {
+            com.example.tools.DownloadStorageHelper.sanitizeFolderName(subject.name, "Series")
+        } else ""
+        val cleanTitle = com.example.tools.DownloadStorageHelper.sanitizeFileName(safeTitle)
 
-        val baseAnyFilmDir = getDownloadStorageDir(context)
-        val showDir = java.io.File(baseAnyFilmDir, safeShowName)
-        if (!showDir.exists()) showDir.mkdirs()
+        val targetDir = if (isSeriesDownload && seriesFolderName.isNotBlank()) {
+            com.example.tools.DownloadStorageHelper.resolveSeriesDir(context, seriesFolderName)
+        } else {
+            com.example.tools.DownloadStorageHelper.resolveDownloadsBaseDir(context)
+        }
 
-        val epDir = java.io.File(showDir, cleanTitle)
-        if (!epDir.exists()) epDir.mkdirs()
+        val targetFile = java.io.File(targetDir, "$cleanTitle.mp4")
+        val partFile = java.io.File(targetDir, "$cleanTitle.mp4.part")
 
-        val targetFile = java.io.File(epDir, "$cleanTitle.mp4")
-        val partFile = java.io.File(epDir, "$cleanTitle.mp4.part")
+        if (isSeriesDownload && seriesFolderName.isNotBlank()) {
+            downloadShowPosterOnce(seriesFolderName, subject.poster, targetDir)
+        } else {
+            downloadShowPosterOnce(cleanTitle, subject.poster, targetDir)
+        }
 
-        // 1. Download Show Poster ONCE into showDir/poster.jpg (never duplicate per episode)
-        downloadShowPosterOnce(safeShowName, subject.poster, showDir)
-
-        // 2. Download all subtitles for this episode into epDir
-        downloadAllSubtitles(epDir, cleanTitle, subtitles)
+        downloadAllSubtitles(targetDir, cleanTitle, subtitles)
 
         val job = viewModelScope.launch(Dispatchers.IO) {
             val currentJob = coroutineContext[kotlinx.coroutines.Job]
@@ -3120,10 +3714,17 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
                 if (currentJob?.isActive == true && partFile.exists() && partFile.length() > 0) {
                     if (targetFile.exists()) targetFile.delete()
                     partFile.renameTo(targetFile)
+                    com.example.tools.DownloadStorageHelper.publishToPublicDownloads(
+                        context = context,
+                        sourceFile = targetFile,
+                        subFolderRelativeToDmx = seriesFolderName,
+                        displayFileName = "$cleanTitle.mp4",
+                        mimeType = "video/mp4"
+                    )
                     withContext(Dispatchers.Main) {
                         inAppDownloads = inAppDownloads.filter { it.id != downloadId }
                         scanDownloadedFiles()
-                        safeToast(context, "Download complete: $safeTitle")
+                        safeToast(context, "Saved to Downloads/DMXplay: $safeTitle")
                     }
                 }
             } catch (e: Exception) {
@@ -3198,8 +3799,42 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectMovieDirect() {
+    fun expandInlineToFullscreen(currentPositionMs: Long) {
+        if (currentPositionMs > 0L) {
+            playbackProgressMs = currentPositionMs
+        }
+        isInlineDetailPlayback = false
+        isPlaying = true
+    }
+
+    fun stopInlinePlayback() {
+        isInlineDetailPlayback = false
+        isPlaying = false
+        playInfo = null
+    }
+
+    fun switchToSubjectAndPlay(target: MovieSubject) {
+        selectSubject(target)
+        if (!target.isTvShow) {
+            selectMovieDirect(inline = false)
+        } else {
+            viewModelScope.launch {
+                // Wait briefly for episodesList if still resolving, then play episode 1
+                for (i in 0 until 20) {
+                    if (episodesList.isNotEmpty()) break
+                    kotlinx.coroutines.delay(150)
+                }
+                val firstEp = episodesList.firstOrNull()
+                if (firstEp != null) {
+                    selectEpisode(firstEp, inline = false)
+                }
+            }
+        }
+    }
+
+    fun selectMovieDirect(inline: Boolean = false) {
         val subject = selectedSubject ?: return
+        isInlineDetailPlayback = inline
         if (subject.id.startsWith("tmdb_") && !isAniFam) {
             isPlaybackLoading = true
             viewModelScope.launch {
@@ -3216,7 +3851,7 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
                         if (fullDetail != null) {
                             setupSubjectWithDetail(fullDetail)
                             selectedSubject = fullDetail
-                            selectMovieDirect()
+                            selectMovieDirect(inline = inline)
                             return@launch
                         }
                     }
@@ -3338,6 +3973,7 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
 
     // Toggle Favorite operation directly via cloud or local cache per provider
     fun toggleFavorite(subject: MovieSubject) {
+        logInteraction(subject, com.example.recommend.RecommendationEngine.ACTION_LIKE)
         viewModelScope.launch {
             if (isCastle) {
                 val cleanId = subject.id.removePrefix("castle_")
@@ -3494,6 +4130,50 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+
+            // Sync bookmark toggle to Cloud Firestore
+            if (firebaseSyncRepository != null && !firebaseUserId.isNullOrBlank()) {
+                val prov = when {
+                    isMxPlayer || subject.id.startsWith("mxplayer_") -> "mxplayer"
+                    isCastle || subject.id.startsWith("castle_") -> "castle"
+                    isAniFam || subject.id.startsWith("anifam_") -> "anifam"
+                    subject.id.startsWith("tmdb_") -> "tmdb"
+                    else -> "moviebox"
+                }
+                val cleanSub = subject.id.removePrefix("moviebox_").removePrefix("anifam_").removePrefix("castle_").removePrefix("mxplayer_").removePrefix("tmdb_")
+                val docId = sanitizeFirestoreId("${prov}_${cleanSub}")
+                val matchingCloudDocs = _cloudFavoritesFirestore.value.filter {
+                    val c = it.subjectId.removePrefix("anifam_").removePrefix("moviebox_").removePrefix("castle_").removePrefix("mxplayer_").removePrefix("tmdb_")
+                    c == cleanSub || it.id == docId || it.id == sanitizeFirestoreId(cleanSub)
+                }
+                if (matchingCloudDocs.isNotEmpty()) {
+                    matchingCloudDocs.forEach { cloudDoc ->
+                        val res = firebaseSyncRepository.removeWatchlistItem(cloudDoc.id)
+                        if (res.isFailure) {
+                            cloudSyncError = res.exceptionOrNull()?.localizedMessage
+                        }
+                    }
+                    // Also ensure local Room does not resurrect the removed item
+                    repository.deleteFavorite(subject.id)
+                    repository.deleteFavorite(cleanSub)
+                    repository.deleteFavorite("${prov}_${cleanSub}")
+                } else {
+                    val item = CloudWatchlistItem(
+                        id = docId,
+                        subjectId = cleanSub.ifBlank { subject.id },
+                        provider = prov,
+                        name = subject.name,
+                        poster = subject.poster,
+                        isTvShow = subject.isTvShow,
+                        rating = subject.rating,
+                        year = subject.year
+                    )
+                    val res = firebaseSyncRepository.upsertWatchlistItem(docId, item)
+                    if (res.isFailure) {
+                        cloudSyncError = res.exceptionOrNull()?.localizedMessage
+                    }
+                }
+            }
         }
     }
 
@@ -3640,6 +4320,9 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            if (durationMs > 60_000L && positionMs.toFloat() / durationMs.toFloat() >= 0.80f && loggedCompletionKeys.add(id)) {
+                logInteraction(subject, com.example.recommend.RecommendationEngine.ACTION_COMPLETE)
+            }
             repository.insertHistory(
                 HistoryEntity(
                     id = id,
@@ -3673,6 +4356,32 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
                             val track = if (selectedResource?.name?.contains("dub", ignoreCase = true) == true) "dub" else "sub"
                             repository.syncAniFamWatchProgress(epId, posSec, durSec, track)
                         }
+                    }
+                }
+            }
+
+            // Real-time Cloud Firestore playback progress sync (throttled to every 5s per item)
+            if (firebaseSyncRepository != null && !firebaseUserId.isNullOrBlank() && positionMs > 0L) {
+                val now = System.currentTimeMillis()
+                if (id != lastCloudHistoryKey || (now - lastCloudHistoryWriteMs) >= 5000L) {
+                    lastCloudHistoryKey = id
+                    lastCloudHistoryWriteMs = now
+                    val safeHistoryId = sanitizeFirestoreId(id)
+                    val cloudHistory = CloudWatchHistoryItem(
+                        id = safeHistoryId,
+                        subjectId = cleanSubjectId.ifBlank { subject.id },
+                        provider = prefix,
+                        name = subject.name,
+                        poster = subject.poster,
+                        isTvShow = subject.isTvShow,
+                        season = (if (subject.isTvShow) currentEpisode?.seasonNumber ?: 1 else 0).toLong(),
+                        episode = (if (subject.isTvShow) currentEpisode?.episodeNumber ?: 1 else 0).toLong(),
+                        seeTime = positionMs.coerceAtLeast(0L),
+                        totalTime = durationMs.coerceAtLeast(0L)
+                    )
+                    val res = firebaseSyncRepository.upsertHistoryItem(safeHistoryId, cloudHistory)
+                    if (res.isFailure) {
+                        cloudSyncError = res.exceptionOrNull()?.localizedMessage
                     }
                 }
             }
@@ -3822,6 +4531,9 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+
+            // Cloud Firestore delete by subject
+            firebaseSyncRepository?.removeHistoryBySubject(subjectId)
         }
     }
 
@@ -3868,6 +4580,15 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
                     repository.deleteAniFamContinueWatching(epId)
                 }
             }
+        }
+
+        // Cloud Firestore delete item
+        firebaseSyncRepository?.let { repo ->
+            repo.removeHistoryItem(sanitizeFirestoreId(id))
+            repo.removeHistoryItem(sanitizeFirestoreId("moviebox_$clean"))
+            repo.removeHistoryItem(sanitizeFirestoreId("anifam_$clean"))
+            repo.removeHistoryItem(sanitizeFirestoreId("castle_$clean"))
+            repo.removeHistoryItem(sanitizeFirestoreId("mxplayer_$clean"))
         }
     }
 

@@ -55,3 +55,8 @@
 
 # Protect SecurityGuard from being stripped
 -keep class com.example.util.SecurityGuard { *; }
+
+# 10. youtubedl-android (yt-dlp + FFmpeg + Aria2c)
+-keep class com.yausername.youtubedl_android.** { *; }
+-dontwarn com.yausername.youtubedl_android.**
+-keepclassmembers class com.yausername.youtubedl_android.mapper.** { *; }

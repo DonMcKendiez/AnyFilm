@@ -5,7 +5,21 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-@Database(entities = [FavoriteEntity::class, HistoryEntity::class], version = 1, exportSchema = false)
+@Database(
+    entities = [
+        FavoriteEntity::class,
+        HistoryEntity::class,
+        LocalPlaylistEntity::class,
+        PlaylistTrackCrossRef::class,
+        CachedLyricsEntity::class,
+        VaultItemEntity::class,
+        DownloadTaskEntity::class,
+        ScheduledReminderEntity::class,
+        UserInteractionEntity::class
+    ],
+    version = 3,
+    exportSchema = false
+)
 abstract class MovieDatabase : RoomDatabase() {
     abstract fun movieDao(): MovieDao
 
@@ -20,8 +34,8 @@ abstract class MovieDatabase : RoomDatabase() {
                     MovieDatabase::class.java,
                     "moviebox_database"
                 )
-                .fallbackToDestructiveMigration()
-                .build()
+                    .fallbackToDestructiveMigration()
+                    .build()
                 INSTANCE = instance
                 instance
             }

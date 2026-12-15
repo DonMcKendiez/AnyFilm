@@ -31,23 +31,43 @@ import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.launch
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.ui.theme.*
+import com.example.ui.viewmodel.CloudSyncViewModel
+import com.example.ui.viewmodel.CloudUiState
 import com.example.ui.viewmodel.MovieViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import android.widget.Toast
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     viewModel: MovieViewModel,
+    cloudSyncViewModel: CloudSyncViewModel? = null,
     onNavigateToHistory: () -> Unit = {},
     onNavigateToWatchlist: () -> Unit = {},
-    onNavigateToManageCategories: () -> Unit = {}
+    onNavigateToManageCategories: () -> Unit = {},
+    onNavigateToPlayer: () -> Unit = {},
+    onNavigateToDownloads: () -> Unit = {},
+    onNavigateToStatusSaver: () -> Unit = {},
+    onNavigateToMp3Converter: () -> Unit = {},
+    onNavigateToVault: () -> Unit = {},
+    onNavigateToDashboard: () -> Unit = {}
 ) {
     var showLoginForm by remember { mutableStateOf(false) }
     var showMxNoLoginDialog by remember { mutableStateOf(false) }
     var showMxGeoWarningDialog by remember { mutableStateOf(false) }
+    var showWebPortalDialog by remember { mutableStateOf(false) }
+    var isGoogleSigningIn by remember { mutableStateOf(false) }
+    val authScope = rememberCoroutineScope()
     val context = LocalContext.current
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val firebaseUser = Firebase.auth.currentUser
+    val cloudProfileState = cloudSyncViewModel?.userProfileState?.collectAsStateWithLifecycle()?.value
+    val cloudProfile = (cloudProfileState as? CloudUiState.Success)?.data ?: viewModel.cloudUserProfile
     val history by viewModel.historyList.collectAsState()
     val favorites by viewModel.favoritesList.collectAsState()
 
@@ -181,16 +201,16 @@ fun SettingsScreen(
                 )
             }
 
-            if (showEditNicknameDialog && viewModel.isLoggedIn) {
+            if (showEditNicknameDialog) {
                 AlertDialog(
                     onDismissRequest = { showEditNicknameDialog = false },
-                    title = { Text("Edit Nickname", color = TextPrimary, fontWeight = FontWeight.Bold) },
+                    title = { Text("Edit Profile Name", color = TextPrimary, fontWeight = FontWeight.Bold) },
                     text = {
                         OutlinedTextField(
                             value = editNickname,
                             onValueChange = { editNickname = it },
-                            label = { Text("Nickname") },
-                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Display Name") },
+                            modifier = Modifier.fillMaxWidth().testTag("edit_display_name_input"),
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = TextPrimary,
@@ -203,11 +223,18 @@ fun SettingsScreen(
                     confirmButton = {
                         Button(
                             onClick = {
-                                viewModel.updateProfile(
-                                    nickname = editNickname,
-                                    avatar = user?.avatar ?: "",
+                                viewModel.updateCloudDisplayName(
+                                    newName = editNickname,
                                     onSuccess = {
-                                        Toast.makeText(context, "Nickname updated", Toast.LENGTH_SHORT).show()
+                                        if (viewModel.isLoggedIn) {
+                                            viewModel.updateProfile(
+                                                nickname = editNickname,
+                                                avatar = user?.avatar ?: "",
+                                                onSuccess = {},
+                                                onError = {}
+                                            )
+                                        }
+                                        Toast.makeText(context, "Profile name synced to cloud", Toast.LENGTH_SHORT).show()
                                         showEditNicknameDialog = false
                                     },
                                     onError = { err ->
@@ -215,7 +242,8 @@ fun SettingsScreen(
                                     }
                                 )
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = CinematicRed)
+                            colors = ButtonDefaults.buttonColors(containerColor = CinematicRed),
+                            modifier = Modifier.testTag("save_display_name_button")
                         ) {
                             Text("Save", fontWeight = FontWeight.Bold)
                         }
@@ -236,124 +264,266 @@ fun SettingsScreen(
                 horizontalAlignment = Alignment.Start,
                 verticalArrangement = Arrangement.Top
             ) {
-                // Section 1: Hero Profile Card
-                Card(
+                // Brand Header Card (PrimeVision Glass card with background-free dMCplay logo)
+                com.example.ui.components.PrimeGlassCard(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable {
-                            if (viewModel.isLoggedIn) {
-                                editNickname = user?.nickname ?: ""
-                                showEditNicknameDialog = true
-                            } else if (viewModel.isMxPlayer) {
-                                showMxNoLoginDialog = true
-                            } else {
-                                showLoginForm = true
-                            }
-                        },
-                    colors = CardDefaults.cardColors(containerColor = ObsidianCard),
-                    shape = RoundedCornerShape(16.dp)
+                        .padding(bottom = 14.dp),
+                    shape = RoundedCornerShape(24.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        // Avatar Circle
-                        Box(
-                            modifier = Modifier
-                                .size(54.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFF222538))
-                                .clickable {
-                                    if (viewModel.isLoggedIn) {
-                                        photoPickerLauncher.launch("image/*")
-                                    } else if (viewModel.isMxPlayer) {
-                                        showMxNoLoginDialog = true
-                                    } else {
-                                        showLoginForm = true
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_dmcplay_logo),
+                            contentDescription = "DMXplay+ dMCplay Logo",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.height(30.dp)
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
                         ) {
-                            val localAvatar = remember(user?.avatar, viewModel.isAniFam) {
-                                if (viewModel.isAniFam) {
-                                    val file = java.io.File(context.filesDir, "anifam_avatar.jpg")
-                                    if (file.exists() && file.length() > 0) file else user?.avatar
+                            Text(
+                                text = "DMXplay+ Profile",
+                                color = MaterialTheme.colorScheme.primary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+
+                val displayTitle = cloudProfile?.displayName?.takeIf { it.isNotBlank() }
+                    ?: firebaseUser?.displayName?.takeIf { it.isNotBlank() }
+                    ?: user?.nickname?.takeIf { it.isNotBlank() }
+                    ?: "DMXplay+ User"
+                val displayEmail = cloudProfile?.email?.takeIf { it.isNotBlank() }
+                    ?: firebaseUser?.email?.takeIf { it.isNotBlank() }
+                    ?: "Google Cloud Account"
+                val cloudErrorText = (cloudProfileState as? CloudUiState.Error)?.message ?: viewModel.cloudSyncError
+
+                val isAnySignedIn = firebaseUser != null || viewModel.isLoggedIn
+
+                // Section 1: Hero Profile Bar (Tapping opens User Dashboard when signed in, or Sign-In/Sign-Up options)
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (isAnySignedIn) {
+                                onNavigateToDashboard()
+                            } else {
+                                showLoginForm = true
+                            }
+                        }
+                        .testTag("settings_profile_bar"),
+                    colors = CardDefaults.cardColors(containerColor = ObsidianCard),
+                    shape = RoundedCornerShape(24.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .clickable {
+                                        if (viewModel.isLoggedIn) {
+                                            photoPickerLauncher.launch("image/*")
+                                        } else {
+                                            editNickname = displayTitle
+                                            showEditNicknameDialog = true
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                val avatarModel = cloudProfile?.photoUrl?.takeIf { it.isNotBlank() }
+                                    ?: firebaseUser?.photoUrl?.toString()?.takeIf { it.isNotBlank() }
+                                    ?: user?.avatar?.takeIf { it.isNotBlank() }
+                                if (avatarModel != null) {
+                                    AsyncImage(
+                                        model = avatarModel,
+                                        contentDescription = "Google Profile Avatar",
+                                        contentScale = ContentScale.Crop,
+                                        placeholder = painterResource(id = R.drawable.ic_default_avatar),
+                                        error = painterResource(id = R.drawable.ic_default_avatar),
+                                        modifier = Modifier.fillMaxSize()
+                                    )
                                 } else {
-                                    val file = java.io.File(context.filesDir, "moviebox_avatar.jpg")
-                                    val legacy = java.io.File(context.filesDir, "avatar.jpg")
-                                    if (file.exists() && file.length() > 0) file 
-                                    else if (legacy.exists() && legacy.length() > 0) legacy 
-                                    else user?.avatar
+                                    Image(
+                                        painter = painterResource(id = R.drawable.ic_default_avatar),
+                                        contentDescription = "Default Avatar",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
                                 }
                             }
-                            if (viewModel.isLoggedIn && (!user?.avatar.isNullOrEmpty() || (localAvatar is java.io.File && localAvatar.exists()))) {
-                                AsyncImage(
-                                    model = localAvatar,
-                                    contentDescription = "Avatar",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else {
-                                Image(
-                                    painter = painterResource(id = R.drawable.ic_default_avatar),
-                                    contentDescription = "Default Avatar",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                        }
 
-                        Spacer(modifier = Modifier.width(14.dp))
+                            Spacer(modifier = Modifier.width(14.dp))
 
-                        // Nickname and status
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (viewModel.isLoggedIn && !user?.nickname.isNullOrEmpty()) user!!.nickname else "Log in to your account",
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TextPrimary
-                            )
-                            Spacer(modifier = Modifier.height(3.dp))
-                            if (viewModel.isLoggedIn) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "ID: ${if (!user?.userId.isNullOrEmpty()) user!!.userId else "00000000"}",
-                                    fontSize = 12.sp,
-                                    color = TextSecondary
+                                    text = displayTitle,
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                            } else {
+                                Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "Sync history, favorites & settings",
+                                    text = displayEmail,
                                     fontSize = 12.sp,
-                                    color = TextSecondary
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = if (cloudErrorText != null) Icons.Filled.CloudOff else Icons.Filled.CloudDone,
+                                        contentDescription = "Cloud Sync Status",
+                                        tint = if (cloudErrorText != null) CoralRed else Color(0xFF4CAF50),
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = if (cloudErrorText != null) "Sync issue" else viewModel.cloudSyncStatus,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (cloudErrorText != null) CoralRed else Color(0xFF4CAF50)
+                                    )
+                                }
                             }
-                        }
 
-                        if (!viewModel.isLoggedIn) {
-                            Button(
-                                onClick = {
-                                    if (viewModel.isMxPlayer) {
-                                        showMxNoLoginDialog = true
-                                    } else {
-                                        showLoginForm = true
+                            if (isAnySignedIn) {
+                                Surface(
+                                    onClick = onNavigateToDashboard,
+                                    shape = CircleShape,
+                                    color = OneUiBlue.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, OneUiBlue.copy(alpha = 0.45f)),
+                                    modifier = Modifier.padding(end = 4.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("Dashboard", color = OneUiBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = OneUiBlue, modifier = Modifier.size(14.dp))
                                     }
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = CinematicRed),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                                modifier = Modifier.height(36.dp)
-                            ) {
-                                Text("Log In", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                }
                             }
-                        } else {
-                            Icon(
-                                imageVector = Icons.Filled.Edit,
-                                contentDescription = "Edit Profile",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
+
+                            IconButton(
+                                onClick = {
+                                    editNickname = displayTitle
+                                    showEditNicknameDialog = true
+                                },
+                                modifier = Modifier.testTag("edit_profile_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Edit,
+                                    contentDescription = "Edit Display Name",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        if (!isAnySignedIn) {
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        isGoogleSigningIn = true
+                                        com.example.ui.auth.onGoogleSignInClicked(
+                                            context = context,
+                                            credentialManager = credentialManager,
+                                            onAuthSuccess = {
+                                                isGoogleSigningIn = false
+                                                Toast.makeText(context, "Signed in with Google!", Toast.LENGTH_SHORT).show()
+                                            },
+                                            onAuthError = { msg ->
+                                                isGoogleSigningIn = false
+                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            },
+                                            scope = authScope,
+                                            onAuthCancelled = { isGoogleSigningIn = false }
+                                        )
+                                    },
+                                    enabled = !isGoogleSigningIn,
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(containerColor = OneUiBlue, contentColor = Color.White),
+                                    modifier = Modifier.weight(1f).height(40.dp)
+                                ) {
+                                    Text(
+                                        text = if (isGoogleSigningIn) "Connecting..." else "Google Sign-In",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = { showLoginForm = true },
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, OneUiBlue.copy(alpha = 0.5f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
+                                    modifier = Modifier.weight(1f).height(40.dp)
+                                ) {
+                                    Text("Email / Signup", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        } else if (!viewModel.isMxPlayer) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        if (!viewModel.isLoggedIn) {
+                                            showLoginForm = true
+                                        }
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (viewModel.isLoggedIn) {
+                                        "Provider Session: ${user?.nickname?.ifBlank { "Connected" } ?: "Connected"}"
+                                    } else {
+                                        "Optional: Link ${if (viewModel.isAniFam) "AniFam (W2G)" else if (viewModel.isCastle) "Castle" else "MovieBox"} account"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = TextSecondary
+                                )
+                                if (!viewModel.isLoggedIn) {
+                                    Text(
+                                        text = "Connect",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = OneUiCyan
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -409,7 +579,7 @@ fun SettingsScreen(
                                                 Spacer(modifier = Modifier.width(8.dp))
                                                 Box(
                                                     modifier = Modifier
-                                                        .background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+                                                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(6.dp))
                                                         .padding(horizontal = 6.dp, vertical = 2.dp)
                                                 ) {
                                                     Text(
@@ -486,7 +656,7 @@ fun SettingsScreen(
                         }
 
                         HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.06f),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
                             thickness = 1.dp,
                             modifier = Modifier.padding(horizontal = 14.dp)
                         )
@@ -625,7 +795,7 @@ fun SettingsScreen(
 
                         if (!viewModel.isMxPlayer) {
                             HorizontalDivider(
-                                color = Color.White.copy(alpha = 0.06f),
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
                                 thickness = 1.dp,
                                 modifier = Modifier.padding(horizontal = 14.dp)
                             )
@@ -683,7 +853,7 @@ fun SettingsScreen(
                             }
 
                             HorizontalDivider(
-                                color = Color.White.copy(alpha = 0.06f),
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
                                 thickness = 1.dp,
                                 modifier = Modifier.padding(horizontal = 14.dp)
                             )
@@ -748,7 +918,7 @@ fun SettingsScreen(
                             }
 
                             HorizontalDivider(
-                                color = Color.White.copy(alpha = 0.06f),
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
                                 thickness = 1.dp,
                                 modifier = Modifier.padding(horizontal = 14.dp)
                             )
@@ -858,17 +1028,12 @@ fun SettingsScreen(
                                 .padding(top = 8.dp, bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Slider(
+                            com.example.ui.components.OneUiSlider(
                                 value = viewModel.maxParallelDownloads.toFloat(),
                                 onValueChange = { viewModel.setParallelDownloads(it.toInt()) },
                                 valueRange = 1f..10f,
                                 steps = 8,
-                                modifier = Modifier.weight(1f),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Color.White,
-                                    activeTrackColor = Color.White,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                                )
+                                modifier = Modifier.weight(1f)
                             )
                             Spacer(modifier = Modifier.width(16.dp))
                             Text(
@@ -882,7 +1047,7 @@ fun SettingsScreen(
                         }
 
                         HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.06f),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
                             thickness = 1.dp,
                             modifier = Modifier.padding(vertical = 10.dp)
                         )
@@ -924,17 +1089,12 @@ fun SettingsScreen(
                                 .padding(top = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Slider(
+                            com.example.ui.components.OneUiSlider(
                                 value = viewModel.maxConcurrentConnections.toFloat(),
                                 onValueChange = { viewModel.setConcurrentConnections(it.toInt()) },
                                 valueRange = 1f..32f,
                                 steps = 30,
-                                modifier = Modifier.weight(1f),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Color.White,
-                                    activeTrackColor = Color.White,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                                )
+                                modifier = Modifier.weight(1f)
                             )
                             Spacer(modifier = Modifier.width(16.dp))
                             Text(
@@ -1134,7 +1294,7 @@ fun SettingsScreen(
                                             focusedTextColor = TextPrimary,
                                             unfocusedTextColor = TextPrimary,
                                             focusedBorderColor = CinematicRed,
-                                            unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
+                                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
                                             cursorColor = CinematicRed
                                         ),
                                         modifier = Modifier
@@ -1214,6 +1374,235 @@ fun SettingsScreen(
 
                 Spacer(modifier = Modifier.height(18.dp))
 
+                // Section Label: LIVE TV & IPTV GUIDE
+                var showIptvCountryDialog by remember { mutableStateOf(false) }
+                var customM3uDraft by remember(viewModel.iptvCustomM3uUrl) { mutableStateOf(viewModel.iptvCustomM3uUrl) }
+                var customXmltvDraft by remember(viewModel.iptvCustomXmltvUrl) { mutableStateOf(viewModel.iptvCustomXmltvUrl) }
+
+                if (showIptvCountryDialog) {
+                    SelectCountryDialog(
+                        currentSelectedCode = viewModel.iptvCountryIso.ifBlank { viewModel.detectedDeviceIso },
+                        onDismiss = { showIptvCountryDialog = false },
+                        onSelectCountry = { country ->
+                            viewModel.updateIptvPreferences(
+                                autoDetect = false,
+                                countryIso = country.code.lowercase(),
+                                countryName = country.name
+                            )
+                            showIptvCountryDialog = false
+                            Toast.makeText(context, "Live TV region set to ${country.name}", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                }
+
+                Text(
+                    text = "LIVE TV & IPTV GUIDE",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextSecondary.copy(alpha = 0.8f),
+                    letterSpacing = 1.sp,
+                    modifier = Modifier.padding(start = 6.dp, bottom = 8.dp)
+                )
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = ObsidianCard),
+                    shape = RoundedCornerShape(18.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto-Detect Location for Channels",
+                                    color = TextPrimary,
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Generates iptv-org channel list & 24h guide for your country",
+                                    color = TextSecondary,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            Switch(
+                                checked = viewModel.iptvAutoDetectLocation,
+                                onCheckedChange = { checked ->
+                                    viewModel.updateIptvPreferences(autoDetect = checked)
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = OneUiBlue
+                                )
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showIptvCountryDialog = true }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Filled.Public, contentDescription = null, tint = OneUiCyan, modifier = Modifier.size(20.dp))
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text("Channel Region Override", color = TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                                    val regionDisplay = if (viewModel.iptvAutoDetectLocation) {
+                                        "Auto (${viewModel.detectedDeviceIso.uppercase()})"
+                                    } else {
+                                        viewModel.iptvCountryName.ifBlank { viewModel.iptvCountryIso.uppercase().ifBlank { "India" } }
+                                    }
+                                    Text(regionDisplay, color = TextSecondary, fontSize = 12.sp)
+                                }
+                            }
+                            Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(18.dp))
+                        }
+
+                        OutlinedTextField(
+                            value = customM3uDraft,
+                            onValueChange = { customM3uDraft = it },
+                            label = { Text("Custom M3U Playlist URL (Optional)", fontSize = 12.sp) },
+                            placeholder = { Text("https://iptv-org.github.io/iptv/countries/us.m3u", fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = OneUiBlue,
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = customXmltvDraft,
+                            onValueChange = { customXmltvDraft = it },
+                            label = { Text("Custom XMLTV EPG URL (Optional)", fontSize = 12.sp) },
+                            placeholder = { Text("https://example.com/epg.xml", fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = OneUiBlue,
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Button(
+                            onClick = {
+                                viewModel.updateIptvPreferences(
+                                    customM3uUrl = customM3uDraft.trim(),
+                                    customXmltvUrl = customXmltvDraft.trim()
+                                )
+                                Toast.makeText(context, "Live TV guide settings applied", Toast.LENGTH_SHORT).show()
+                            },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = OneUiBlue, contentColor = Color.White),
+                            modifier = Modifier.fillMaxWidth().height(42.dp)
+                        ) {
+                            Text("Apply & Refresh Live TV Guide", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                // Section Label: NOTIFICATIONS & REMINDERS
+                Text(
+                    text = "NOTIFICATIONS & REMINDERS",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextSecondary.copy(alpha = 0.8f),
+                    letterSpacing = 1.sp,
+                    modifier = Modifier.padding(start = 6.dp, bottom = 8.dp)
+                )
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = ObsidianCard),
+                    shape = RoundedCornerShape(18.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Live TV Programme Alerts", color = TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Notify before bookmarked EPG shows air", color = TextSecondary, fontSize = 11.5.sp)
+                            }
+                            Switch(
+                                checked = viewModel.notifyProgrammesEnabled,
+                                onCheckedChange = { viewModel.setProgrammeNotificationsEnabled(it) },
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = OneUiBlue)
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("New Movies & Tracked Episodes", color = TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Alert when marked movies or series episodes drop", color = TextSecondary, fontSize = 11.5.sp)
+                            }
+                            Switch(
+                                checked = viewModel.notifyUpcomingEnabled,
+                                onCheckedChange = { viewModel.setUpcomingNotificationsEnabled(it) },
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = OneUiBlue)
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("GitHub Release App Updates", color = TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Alert when a new DMXplay+ APK version is published", color = TextSecondary, fontSize = 11.5.sp)
+                            }
+                            Switch(
+                                checked = viewModel.notificationsUpdateEnabled,
+                                onCheckedChange = { viewModel.setUpdateNotificationsEnabled(it) },
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = OneUiBlue)
+                            )
+                        }
+                    }
+                }
+
+                SettingsAudioSection(
+                    onNavigateToPlayer = onNavigateToPlayer,
+                    onNavigateToDownloads = onNavigateToDownloads,
+                    onNavigateToStatusSaver = onNavigateToStatusSaver,
+                    onNavigateToMp3Converter = onNavigateToMp3Converter,
+                    onNavigateToVault = onNavigateToVault
+                )
+
+                Spacer(modifier = Modifier.height(18.dp))
+
                 // Section Label: ABOUT & COMMUNITY
                 Text(
                     text = "ABOUT & COMMUNITY",
@@ -1237,7 +1626,7 @@ fun SettingsScreen(
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = ObsidianCard),
-                    shape = RoundedCornerShape(16.dp)
+                    shape = RoundedCornerShape(24.dp)
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
 
@@ -1283,7 +1672,58 @@ fun SettingsScreen(
                         }
 
                         HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.06f),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(horizontal = 14.dp)
+                        )
+
+                        if (showWebPortalDialog) {
+                            WebPortalDialog(
+                                viewModel = viewModel,
+                                initialUrl = "http://127.0.0.1:3000/web",
+                                onDismiss = { showWebPortalDialog = false }
+                            )
+                        }
+
+                        // Embedded MovieBox Web Player Row
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showWebPortalDialog = true }
+                                .padding(horizontal = 14.dp, vertical = 14.dp)
+                                .testTag("open_web_player_button"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PlayCircle,
+                                contentDescription = "MovieBox Web Player",
+                                tint = AccentAmber,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "DMXplay+ Web Player (In-App)",
+                                    color = TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Stream online via DMXplay+ Web UI + Cloud Sync",
+                                    color = TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Filled.ChevronRight,
+                                contentDescription = "Open Web Player",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
                             thickness = 1.dp,
                             modifier = Modifier.padding(horizontal = 14.dp)
                         )
@@ -1296,13 +1736,14 @@ fun SettingsScreen(
                                     try {
                                         val intent = android.content.Intent(
                                             android.content.Intent.ACTION_VIEW,
-                                            android.net.Uri.parse("https://anyfilm.pages.dev/")
+                                            android.net.Uri.parse("https://dmxplay.site/")
                                         )
                                         intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                                         context.startActivity(intent)
                                     } catch (_: Exception) { }
                                 }
-                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                                .padding(horizontal = 14.dp, vertical = 14.dp)
+                                .testTag("official_website_button"),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
@@ -1314,13 +1755,13 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Official Website",
+                                    text = "DMXplay+ Web & APK Portal",
                                     color = TextPrimary,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Visit anyfilm.pages.dev",
+                                    text = "https://dmxplay.site • Watch Online & Get APK",
                                     color = TextSecondary,
                                     fontSize = 12.sp
                                 )
@@ -1334,7 +1775,7 @@ fun SettingsScreen(
                         }
 
                         HorizontalDivider(
-                            color = Color.White.copy(alpha = 0.06f),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
                             thickness = 1.dp,
                             modifier = Modifier.padding(horizontal = 14.dp)
                         )
@@ -1433,7 +1874,7 @@ fun SettingsScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(12.dp))
-                                            .background(if (isSelected) CinematicRed.copy(alpha = 0.15f) else Color.White.copy(alpha = 0.04f))
+                                            .background(if (isSelected) CinematicRed.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
                                             .clickable { onSelect() }
                                             .padding(14.dp),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -1561,12 +2002,12 @@ fun SettingsScreen(
 
                 Spacer(modifier = Modifier.height(28.dp))
 
-                // Sign Out Button (if logged in)
-                if (viewModel.isLoggedIn) {
+                // Sign Out Button (Google / Firebase + Provider session)
+                if (firebaseUser != null || viewModel.isLoggedIn) {
                     Button(
                         onClick = {
-                            viewModel.logoutUser {
-                                Toast.makeText(context, "Logged out successfully", Toast.LENGTH_SHORT).show()
+                            viewModel.signOutFirebaseSession(credentialManager) {
+                                Toast.makeText(context, "Signed out successfully", Toast.LENGTH_SHORT).show()
                             }
                         },
                         modifier = Modifier
@@ -1575,7 +2016,7 @@ fun SettingsScreen(
                             .height(48.dp)
                             .testTag("logout_button"),
                         colors = ButtonDefaults.buttonColors(containerColor = CinematicRed),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = CircleShape
                     ) {
                         Icon(imageVector = Icons.Filled.ExitToApp, contentDescription = "Log Out")
                         Spacer(modifier = Modifier.width(8.dp))
@@ -1583,7 +2024,7 @@ fun SettingsScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(80.dp))
+                Spacer(modifier = Modifier.height(116.dp))
             }
         } else {
             AuthSheet(viewModel = viewModel, onDismiss = { showLoginForm = false })
@@ -1794,7 +2235,7 @@ fun WatchTogetherHubDialog(
                                                 }
 
                                                 Surface(
-                                                    color = Color.White.copy(alpha = 0.1f),
+                                                    color = MaterialTheme.colorScheme.surfaceVariant,
                                                     shape = RoundedCornerShape(4.dp)
                                                 ) {
                                                     Text(
@@ -1853,7 +2294,7 @@ fun WatchTogetherHubDialog(
                                         singleLine = true,
                                         colors = OutlinedTextFieldDefaults.colors(
                                             focusedBorderColor = CinematicRed,
-                                            unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
+                                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
                                             focusedTextColor = TextPrimary,
                                             unfocusedTextColor = TextPrimary
                                         ),

@@ -13,16 +13,24 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshotFlow
@@ -34,6 +42,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,26 +50,47 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
+import com.example.R
 import com.example.data.network.OttPlatform
 import com.example.data.network.TmdbOttService
 import com.example.data.model.CategorySection
 import com.example.data.model.MovieSubject
+import com.example.recommend.RecommendationEngine
 import com.example.ui.components.DashboardShimmerScreen
+import com.example.ui.components.DmxEmptyState
+import com.example.ui.components.DmxWaveformLoader
 import com.example.ui.components.MovieGridItem
+import com.example.ui.components.PrimeSectionHeader
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.MovieViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-fun HomeScreen(viewModel: MovieViewModel) {
+fun HomeScreen(
+    viewModel: MovieViewModel,
+    onNavigateToLiveTv: () -> Unit = {},
+    onNavigateToExplore: () -> Unit = {},
+    onNavigateToFavourites: () -> Unit = {},
+    onNavigateToForYou: () -> Unit = {}
+) {
+    val homeContext = LocalContext.current
     val trending by viewModel.trendingMovies.collectAsState()
     val categoryMovies by viewModel.categoryMovies.collectAsState()
     val categorySections by viewModel.categorySections.collectAsState()
     val favorites by viewModel.favoritesList.collectAsState()
+    val history by viewModel.historyList.collectAsState()
+    val interactions by viewModel.recentInteractionsFlow.collectAsState(initial = emptyList())
+    val reminders by viewModel.allRemindersFlow.collectAsState(initial = emptyList())
+    val upcomingReleases = viewModel.upcomingReleases
 
     var selectedCatalogSection by remember { mutableStateOf<CategorySection?>(null) }
     var selectedOttPlatform by remember { mutableStateOf<OttPlatform?>(null) }
+
+    LaunchedEffect(Unit) {
+        viewModel.loadPopularActorsIfNeeded()
+        viewModel.loadUpcomingReleases()
+    }
 
     val validSections = remember(categorySections) {
         categorySections.filter { sec ->
@@ -130,14 +160,139 @@ fun HomeScreen(viewModel: MovieViewModel) {
                 .fillMaxSize()
                 .background(ObsidianDark)
         ) {
-            // Hero Slider/Banner Section (Auto-cycling Carousel)
+            // PrimeVision x One UI Top Bar with transparent dMCplay logo + circular Glass Actions
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_dmcplay_logo),
+                        contentDescription = "DMXplay+ Logo",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.height(30.dp)
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            onClick = onNavigateToFavourites,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.FavoriteBorder,
+                                    contentDescription = "Favourites",
+                                    tint = TextPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = onNavigateToExplore,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.Search,
+                                    contentDescription = "Explore",
+                                    tint = TextPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = onNavigateToForYou,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .height(38.dp)
+                                .testTag("home_for_you_reels_pill")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Whatshot,
+                                    contentDescription = "For You Reels",
+                                    tint = OneUiCyan,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "For You",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Horizontal Category Pill Bar right under Header (PrimeVision style)
+            item {
+                val categories by viewModel.activeCategories.collectAsState()
+                LaunchedEffect(categories) {
+                    if (categories.isNotEmpty() && categories.none { it.first == viewModel.selectedCategoryTab }) {
+                        viewModel.loadCategoryList(categories.first().first)
+                    }
+                }
+                if (categories.size > 1) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                    ) {
+                        items(categories) { cat ->
+                            val selected = viewModel.selectedCategoryTab == cat.first
+                            FilterChip(
+                                selected = selected,
+                                onClick = { viewModel.loadCategoryList(cat.first) },
+                                label = { Text(cat.second, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold) },
+                                shape = CircleShape,
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = Color.White,
+                                    containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+                                    labelColor = TextSecondary
+                                ),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) Color.Transparent else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Rounded PrimeVision Hero Showcase Card
             if (bannerMovies.isNotEmpty()) {
                 item {
                     val pagerState = androidx.compose.foundation.pager.rememberPagerState(pageCount = { bannerMovies.size })
 
                     LaunchedEffect(pagerState, bannerMovies) {
                         while (bannerMovies.isNotEmpty()) {
-                            kotlinx.coroutines.delay(4500)
+                            kotlinx.coroutines.delay(4800)
                             val nextPage = (pagerState.currentPage + 1) % bannerMovies.size
                             pagerState.animateScrollToPage(nextPage)
                         }
@@ -146,7 +301,9 @@ fun HomeScreen(viewModel: MovieViewModel) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(420.dp)
+                            .padding(horizontal = 16.dp)
+                            .height(358.dp)
+                            .clip(RoundedCornerShape(26.dp))
                     ) {
                         androidx.compose.foundation.pager.HorizontalPager(
                             state = pagerState,
@@ -183,117 +340,126 @@ fun HomeScreen(viewModel: MovieViewModel) {
                                     modifier = Modifier.fillMaxSize()
                                 )
 
-                                // Multi-stop gradient: soft top vignette + deep bottom fade
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .background(
                                             Brush.verticalGradient(
                                                 colors = listOf(
-                                                    Color.Black.copy(alpha = 0.45f),
+                                                    Color.Black.copy(alpha = 0.25f),
                                                     Color.Transparent,
-                                                    Color.Transparent,
-                                                    ObsidianDark.copy(alpha = 0.5f),
-                                                    ObsidianDark.copy(alpha = 0.85f),
-                                                    ObsidianDark
+                                                    Color.Black.copy(alpha = 0.65f),
+                                                    Color.Black.copy(alpha = 0.94f)
                                                 )
                                             )
                                         )
                                 )
 
+                                // "Now Popular" top pill
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.Black.copy(alpha = 0.56f),
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(14.dp)
+                                ) {
+                                    Text(
+                                        text = "Now Popular",
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                    )
+                                }
+
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.BottomStart)
-                                        .padding(start = 16.dp, end = 16.dp, bottom = 18.dp)
+                                        .padding(18.dp)
                                 ) {
-                                    // Metadata Row (Year & Rating, without distracting red badge)
-                                    val hasMetadata = !heroMovie.year.isNullOrBlank() || !heroMovie.rating.isNullOrBlank()
-                                    if (hasMetadata) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            if (!heroMovie.year.isNullOrBlank()) {
-                                                Text(
-                                                    text = heroMovie.year,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = TextSecondary
-                                                )
-                                            }
-
-                                            if (!heroMovie.year.isNullOrBlank() && !heroMovie.rating.isNullOrBlank()) {
-                                                Text(text = "•", fontSize = 12.sp, color = TextSecondary)
-                                            }
-
-                                            if (!heroMovie.rating.isNullOrBlank()) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (!heroMovie.rating.isNullOrBlank()) {
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = Color(0xFFF5C518)
+                                            ) {
                                                 Text(
                                                     text = "★ ${heroMovie.rating}",
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = Color(0xFFFFC107)
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    color = Color.Black,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                                                 )
                                             }
                                         }
-                                        Spacer(modifier = Modifier.height(6.dp))
+                                        if (!heroMovie.year.isNullOrBlank()) {
+                                            Text(
+                                                text = heroMovie.year,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = Color.White.copy(alpha = 0.85f)
+                                            )
+                                        }
+                                        if (heroMovie.genres.isNotEmpty()) {
+                                            Text(
+                                                text = heroMovie.genres.take(2).joinToString(" • "),
+                                                fontSize = 12.sp,
+                                                color = Color.White.copy(alpha = 0.82f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
 
-                                    // Hero Title
+                                    Spacer(modifier = Modifier.height(6.dp))
+
                                     Text(
                                         text = heroMovie.name,
-                                        fontSize = 26.sp,
+                                        fontSize = 24.sp,
                                         fontWeight = FontWeight.ExtraBold,
-                                        color = TextPrimary,
+                                        color = Color.White,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
 
-                                    // Genre Row
-                                    if (heroMovie.genres.isNotEmpty()) {
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(
-                                            text = heroMovie.genres.joinToString(" • "),
-                                            fontSize = 13.sp,
-                                            color = TextSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
+                                    Spacer(modifier = Modifier.height(12.dp))
 
-                                    Spacer(modifier = Modifier.height(14.dp))
-
-                                    // Dual Action Buttons (Play + Watchlist)
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        // Primary Play Button
                                         Button(
                                             onClick = { viewModel.selectSubject(heroMovie) },
-                                            colors = ButtonDefaults.buttonColors(containerColor = CinematicRed),
-                                            shape = RoundedCornerShape(24.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.primary,
+                                                contentColor = Color.White
+                                            ),
+                                            shape = CircleShape,
                                             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Filled.PlayArrow,
-                                                contentDescription = "Play",
-                                                modifier = Modifier.size(20.dp)
+                                                contentDescription = "Watch Now",
+                                                modifier = Modifier.size(18.dp)
                                             )
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Play", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                            Text("Watch Now", fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
                                         }
 
-                                        // Secondary Watchlist Button
                                         val isFav = favorites.any {
                                             it.id == heroMovie.id || it.id == "moviebox_${heroMovie.id}" ||
                                             it.id.removePrefix("moviebox_") == heroMovie.id.removePrefix("moviebox_")
                                         }
                                         OutlinedButton(
                                             onClick = { viewModel.toggleFavorite(heroMovie) },
-                                            shape = RoundedCornerShape(24.dp),
-                                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                                            shape = CircleShape,
+                                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
                                             colors = ButtonDefaults.outlinedButtonColors(
-                                                containerColor = Color.White.copy(alpha = 0.12f),
+                                                containerColor = Color.Black.copy(alpha = 0.45f),
                                                 contentColor = Color.White
                                             ),
                                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
@@ -301,13 +467,13 @@ fun HomeScreen(viewModel: MovieViewModel) {
                                             Icon(
                                                 imageVector = if (isFav) Icons.Filled.Check else Icons.Filled.Add,
                                                 contentDescription = if (isFav) "In Watchlist" else "Add to Watchlist",
-                                                modifier = Modifier.size(18.dp)
+                                                modifier = Modifier.size(17.dp)
                                             )
-                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Spacer(modifier = Modifier.width(5.dp))
                                             Text(
-                                                text = if (isFav) "In Watchlist" else "Watchlist",
+                                                text = if (isFav) "Saved" else "Watchlist",
                                                 fontWeight = FontWeight.SemiBold,
-                                                fontSize = 14.sp
+                                                fontSize = 13.sp
                                             )
                                         }
                                     }
@@ -318,7 +484,7 @@ fun HomeScreen(viewModel: MovieViewModel) {
                 }
             }
 
-            // 2. OTT Platform Icons row (MovieBox & Castle separated)
+            // 2. OTT Platform Icons row
             if (viewModel.isMovieBox) {
                 item {
                     OttPlatformRow(
@@ -339,37 +505,143 @@ fun HomeScreen(viewModel: MovieViewModel) {
                 }
             }
 
-            // Horizontal Category filter chips (Immediately beneath OTT Row)
-            item {
-                Column(modifier = Modifier.padding(top = 16.dp)) {
-                    val categories by viewModel.activeCategories.collectAsState()
-
-                    LaunchedEffect(categories) {
-                        if (categories.isNotEmpty() && categories.none { it.first == viewModel.selectedCategoryTab }) {
-                            viewModel.loadCategoryList(categories.first().first)
+            // Spotlight Actors Rail on Home
+            if (viewModel.popularActors.isNotEmpty()) {
+                item {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    PrimeSectionHeader(title = "Spotlight Actors")
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(viewModel.popularActors.take(12), key = { it.personId }) { actor ->
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .width(74.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        viewModel.openActorProfile(
+                                            actorName = actor.name,
+                                            personId = actor.personId,
+                                            avatarHint = actor.profileUrl
+                                        )
+                                    }
+                                    .padding(vertical = 2.dp)
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                                    modifier = Modifier.size(58.dp)
+                                ) {
+                                    AsyncImage(
+                                        model = actor.profileUrl,
+                                        contentDescription = actor.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Text(
+                                    text = actor.name,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
+                }
+            }
 
-                    // Hide category tab row when only 1 category exists
-                    if (categories.size > 1) {
+            // TikTok-Ranked "Picked For You" Shelf + Reels Launcher
+            item {
+                val smartRanked = remember(validSections, trending, interactions.size, favorites.size) {
+                    val pool = (trending + validSections.flatMap { it.items }).distinctBy { it.id }
+                    RecommendationEngine.rankCandidates(
+                        candidates = pool,
+                        interactions = interactions,
+                        history = history,
+                        favorites = favorites
+                    ).take(14)
+                }
+                if (smartRanked.isNotEmpty()) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(top = 14.dp)) {
+                        PrimeSectionHeader(
+                            title = "Picked For You",
+                            actionText = "Open Reels",
+                            onActionClick = onNavigateToForYou
+                        )
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp),
-                            horizontalArrangement = if (categories.size <= 4) Arrangement.SpaceBetween else Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(categories) { cat ->
-                                FilterChip(
-                                    selected = viewModel.selectedCategoryTab == cat.first,
-                                    onClick = { viewModel.loadCategoryList(cat.first) },
-                                    label = { Text(cat.second) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = CinematicRed,
-                                        selectedLabelColor = Color.White,
-                                        containerColor = ObsidianCard,
-                                        labelColor = TextSecondary
-                                    ),
-                                    border = null
-                                )
+                            items(smartRanked, key = { "rec_${it.subject.id}" }) { ranked ->
+                                Box(modifier = Modifier.width(118.dp)) {
+                                    MovieGridItem(ranked.subject, modifier = Modifier.fillMaxWidth()) {
+                                        viewModel.selectSubject(ranked.subject)
+                                    }
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = OneUiBlue.copy(alpha = 0.9f),
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "${ranked.matchPercent}%",
+                                            color = Color.White,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Upcoming Movies & Series (Tap Bell for Release Reminders)
+            if (upcomingReleases.isNotEmpty()) {
+                item {
+                    val reminderIds = remember(reminders) { reminders.map { it.id }.toSet() }
+                    Column(modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
+                        PrimeSectionHeader(title = "Coming Soon • Tap Bell for Alerts")
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(upcomingReleases, key = { "up_${it.id}" }) { upcoming ->
+                                val isReminded = "subj_${upcoming.id}" in reminderIds
+                                Box(modifier = Modifier.width(118.dp)) {
+                                    MovieGridItem(upcoming, modifier = Modifier.fillMaxWidth()) {
+                                        viewModel.selectSubject(upcoming)
+                                    }
+                                    Surface(
+                                        onClick = { viewModel.toggleSubjectReminder(homeContext, upcoming) },
+                                        shape = CircleShape,
+                                        color = if (isReminded) OneUiBlue else Color.Black.copy(alpha = 0.68f),
+                                        border = BorderStroke(1.dp, if (isReminded) OneUiCyan else Color.White.copy(alpha = 0.35f)),
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(6.dp)
+                                            .size(30.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = if (isReminded) Icons.Filled.NotificationsActive else Icons.Outlined.Notifications,
+                                                contentDescription = "Remind Me",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -378,52 +650,20 @@ fun HomeScreen(viewModel: MovieViewModel) {
 
             // Category Content & Thematic Sections
             if (validSections.size > 1) {
-                // Multi-section feed (e.g. Home with Trending, Latest, Popular, etc.): horizontal shelves
                 validSections.forEachIndexed { index, section ->
                     item {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = if (index == 0) 4.dp else 20.dp)
+                                .padding(top = if (index == 0) 8.dp else 18.dp)
                         ) {
-                            val showSectionTitle = index > 0 && section.title.isNotBlank()
+                            val showSectionTitle = section.title.isNotBlank()
                             if (showSectionTitle) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = section.title,
-                                        fontSize = 17.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = TextPrimary
-                                    )
-                                    // "ALL" button shown on sections after the first section (index > 0)
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable { selectedCatalogSection = section }
-                                            .padding(horizontal = 6.dp, vertical = 4.dp)
-                                    ) {
-                                        Text(
-                                            text = "ALL",
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = TextSecondary
-                                        )
-                                        Spacer(modifier = Modifier.width(3.dp))
-                                        Icon(
-                                            imageVector = Icons.Filled.ChevronRight,
-                                            contentDescription = "All",
-                                            tint = TextSecondary,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    }
-                                }
+                                PrimeSectionHeader(
+                                    title = section.title,
+                                    actionText = "See all",
+                                    onActionClick = { selectedCatalogSection = section }
+                                )
                             }
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 16.dp),
@@ -470,62 +710,26 @@ fun HomeScreen(viewModel: MovieViewModel) {
                                 .height(220.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            CircularProgressIndicator(
-                                color = CinematicRed,
-                                modifier = Modifier.size(36.dp)
-                            )
+                            DmxWaveformLoader(caption = "Loading titles...")
                         }
                     }
                 } else {
                     item {
-                        Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 80.dp, bottom = 40.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.WifiOff,
-                                contentDescription = "Connection issue",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(54.dp)
-                            )
-                            Spacer(modifier = Modifier.height(14.dp))
-                            Text(
-                                text = "Unable to load feed",
-                                color = TextPrimary,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Check network or switch provider in Settings",
-                                color = TextSecondary,
-                                fontSize = 13.sp
-                            )
-                            Spacer(modifier = Modifier.height(16.dp))
-                            Button(
-                                onClick = { viewModel.refreshAllTabs(forceNetwork = true) },
-                                colors = ButtonDefaults.buttonColors(containerColor = CinematicRed),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = "Retry", modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Retry", fontWeight = FontWeight.Bold)
-                            }
-                        }
+                        DmxEmptyState(
+                            title = "Unable to load feed",
+                            subtitle = "Check network or switch provider in Settings",
+                            useMutedFace = true,
+                            actionLabel = "Retry",
+                            onAction = { viewModel.refreshAllTabs(forceNetwork = true) },
+                            modifier = Modifier.padding(top = 48.dp, bottom = 32.dp)
+                        )
                     }
                 }
-            }
         }
 
-            // Bottom space padding
+            // Bottom space padding for floating pill nav bar
             item {
-                Spacer(modifier = Modifier.height(80.dp))
+                Spacer(modifier = Modifier.height(116.dp))
             }
         }
     }

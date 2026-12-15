@@ -22,6 +22,7 @@ import com.example.data.network.TmdbOttService
 import com.example.data.preferences.PreferencesManager
 import com.example.util.AppNotificationHelper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -84,7 +85,14 @@ class RecommendationAndUpdateWorker(
             checkAndNotifyAppUpdate(prefs)
         }
 
+        if (prefs.notifyProgrammesEnabled || prefs.notifyUpcomingEnabled) {
+            sweepDueScheduledReminders()
+        }
+
         if (prefs.notificationsRecommendationsEnabled) {
+            if (prefs.notifyUpcomingEnabled) {
+                checkTrackedSeriesNewEpisodes(prefs)
+            }
             val now = System.currentTimeMillis()
             if (now - prefs.lastRecommendationNotificationTime >= (REC_COOLDOWN_MS - REC_JITTER_GRACE_MS)) {
                 checkAndNotifyNewRelease(prefs)
@@ -94,16 +102,150 @@ class RecommendationAndUpdateWorker(
         Result.success()
     }
 
+    private suspend fun sweepDueScheduledReminders() {
+        try {
+            val dao = MovieDatabase.getDatabase(applicationContext).movieDao()
+            val now = System.currentTimeMillis()
+            val window = now + 5L * 60 * 1000L
+            val all = dao.getAllRemindersDirect()
+            for (rem in all) {
+                if (!rem.isTriggered && rem.triggerAtMs <= window) {
+                    AppNotificationHelper.showScheduledReminderNotification(applicationContext, rem)
+                    dao.markReminderTriggered(rem.id)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Scheduled reminder sweep failed: ${e.message}")
+        }
+    }
+
+    private suspend fun checkTrackedSeriesNewEpisodes(prefs: PreferencesManager) {
+        try {
+            val dao = MovieDatabase.getDatabase(applicationContext).movieDao()
+            val favorites = dao.getAllFavorites().first().filter { it.isTvShow }
+            val trackedReminders = dao.getAllRemindersDirect().filter { it.reminderType == "TRACKED_SERIES" }
+            val watchedSeries = (favorites.map { Triple(it.id, it.name, it.poster) } +
+                trackedReminders.map { Triple(it.subjectId, it.title, it.posterOrLogoUrl) })
+                .distinctBy { normalizeTitle(it.second) }
+                .take(8)
+
+            if (watchedSeries.isEmpty()) return
+            val alreadyNotified = prefs.getNotifiedRecommendationIds()
+            val now = System.currentTimeMillis()
+            val dateFmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+
+            for ((subjectId, seriesName, posterFallback) in watchedSeries) {
+                val airInfo = TmdbOttService.fetchLatestSeriesEpisodeInfo(seriesName) ?: continue
+                val epMarker = "ep_${normalizeTitle(airInfo.seriesTitle)}_S${airInfo.seasonNumber}_E${airInfo.episodeNumber}"
+                if (epMarker in alreadyNotified) continue
+
+                val airDateMs = try { dateFmt.parse(airInfo.airDate)?.time ?: 0L } catch (_: Exception) { 0L }
+                val daysAgo = (now - airDateMs) / (24L * 3600 * 1000)
+                if (airDateMs > 0L && daysAgo in 0..7) {
+                    val epCode = "S${airInfo.seasonNumber.toString().padStart(2, '0')}E${airInfo.episodeNumber.toString().padStart(2, '0')}"
+                    val sub = "$epCode${if (airInfo.episodeName.isNotBlank()) " • ${airInfo.episodeName}" else ""} is out now!"
+                    AppNotificationHelper.showNewReleaseNotification(
+                        context = applicationContext,
+                        subjectId = subjectId,
+                        title = "${airInfo.seriesTitle} ($epCode)",
+                        subtitle = sub,
+                        posterUrl = airInfo.posterUrl.ifBlank { posterFallback },
+                        isTvShow = true,
+                        provider = prefs.activeProvider,
+                        badgeHeader = "New Episode Out"
+                    )
+                    prefs.addNotifiedRecommendationId(epMarker)
+                    break
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Tracked series episode check failed: ${e.message}")
+        }
+    }
+
+    private fun isVersionStringGreater(remote: String, local: String): Boolean {
+        if (remote.isBlank() || local.isBlank()) return false
+        val rParts = remote.split(".").mapNotNull { it.filter { ch -> ch.isDigit() }.toIntOrNull() }
+        val lParts = local.split(".").mapNotNull { it.filter { ch -> ch.isDigit() }.toIntOrNull() }
+        val maxLen = maxOf(rParts.size, lParts.size)
+        for (i in 0 until maxLen) {
+            val rVal = rParts.getOrElse(i) { 0 }
+            val lVal = lParts.getOrElse(i) { 0 }
+            if (rVal > lVal) return true
+            if (rVal < lVal) return false
+        }
+        return false
+    }
+
     private fun checkAndNotifyAppUpdate(prefs: PreferencesManager) {
         try {
-            val endpoints = listOf(
-                String(Base64.decode("aHR0cHM6Ly9jZG4uanNkZWxpdnIubmV0L2doL3NvbG8xMjM0NTY4OS9BbnlGaWxtQG1haW4vdmVyc2lvbi5qc29u", Base64.DEFAULT), Charsets.UTF_8).trim(),
-                String(Base64.decode("aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL3NvbG8xMjM0NTY4OS9BbnlGaWxtL21haW4vdmVyc2lvbi5qc29u", Base64.DEFAULT), Charsets.UTF_8).trim()
-            )
             val client = OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(10, TimeUnit.SECONDS)
                 .build()
+
+            val pInfo = applicationContext.packageManager.getPackageInfo(applicationContext.packageName, 0)
+            val currentVersionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pInfo.longVersionCode.toInt()
+            } else {
+                @Suppress("DEPRECATION")
+                pInfo.versionCode
+            }
+            val currentVersionName = pInfo.versionName ?: "2.0"
+
+            // 1. Check official GitHub Releases API first (DonMcKendiez/AnyFilm)
+            try {
+                val ghReq = Request.Builder()
+                    .url("https://api.github.com/repos/DonMcKendiez/AnyFilm/releases/latest")
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "DMXplayPlusApp")
+                    .build()
+                client.newCall(ghReq).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val raw = resp.body?.string()
+                        if (!raw.isNullOrBlank()) {
+                            val ghJson = JSONObject(raw)
+                            val tag = ghJson.optString("tag_name", "").trim()
+                            val cleanVersion = tag.removePrefix("v").removePrefix("V").trim()
+                            val changelog = ghJson.optString("body", "").trim()
+                            val assets = ghJson.optJSONArray("assets")
+                            var apkDownloadUrl = ""
+                            if (assets != null) {
+                                for (i in 0 until assets.length()) {
+                                    val asset = assets.getJSONObject(i)
+                                    val dl = asset.optString("browser_download_url", "")
+                                    if (dl.endsWith(".apk", ignoreCase = true)) {
+                                        apkDownloadUrl = dl
+                                        break
+                                    }
+                                }
+                            }
+                            if (apkDownloadUrl.isBlank()) {
+                                apkDownloadUrl = ghJson.optString("html_url", "")
+                            }
+                            val derivedCode = cleanVersion.filter { it.isDigit() }.toIntOrNull() ?: 0
+                            if (isVersionStringGreater(cleanVersion, currentVersionName) &&
+                                apkDownloadUrl.isNotBlank() &&
+                                derivedCode != prefs.lastNotifiedUpdateVersionCode
+                            ) {
+                                AppNotificationHelper.showAppUpdateNotification(
+                                    context = applicationContext,
+                                    versionName = if (tag.isNotBlank()) tag else cleanVersion,
+                                    changelog = changelog
+                                )
+                                if (derivedCode > 0) prefs.lastNotifiedUpdateVersionCode = derivedCode
+                                return
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+
+            // 2. Fallback to version.json endpoints
+            val endpoints = listOf(
+                String(Base64.decode("aHR0cHM6Ly9jZG4uanNkZWxpdnIubmV0L2doL3NvbG8xMjM0NTY4OS9BbnlGaWxtQG1haW4vdmVyc2lvbi5qc29u", Base64.DEFAULT), Charsets.UTF_8).trim(),
+                String(Base64.decode("aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL3NvbG8xMjM0NTY4OS9BbnlGaWxtL21haW4vdmVyc2lvbi5qc29u", Base64.DEFAULT), Charsets.UTF_8).trim()
+            )
 
             var bodyString: String? = null
             for (url in endpoints) {
@@ -111,7 +253,7 @@ class RecommendationAndUpdateWorker(
                     val finalUrl = if (url.contains("jsdelivr")) "$url?t=${System.currentTimeMillis()}" else url
                     val req = Request.Builder()
                         .url(finalUrl)
-                        .header("User-Agent", "AnyFilmApp")
+                        .header("User-Agent", "DMXplayPlusApp")
                         .header("Cache-Control", "no-cache")
                         .build()
                     client.newCall(req).execute().use { resp ->
@@ -130,15 +272,7 @@ class RecommendationAndUpdateWorker(
             val changelog = json.optString("changelog", "").trim()
             val downloadUrl = json.optString("downloadUrl", "").trim()
 
-            val pInfo = applicationContext.packageManager.getPackageInfo(applicationContext.packageName, 0)
-            val currentVersionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                pInfo.longVersionCode.toInt()
-            } else {
-                @Suppress("DEPRECATION")
-                pInfo.versionCode
-            }
-
-            if (remoteVersionCode > currentVersionCode &&
+            if ((remoteVersionCode > currentVersionCode || isVersionStringGreater(remoteVersionName, currentVersionName)) &&
                 downloadUrl.isNotEmpty() &&
                 remoteVersionCode > prefs.lastNotifiedUpdateVersionCode
             ) {

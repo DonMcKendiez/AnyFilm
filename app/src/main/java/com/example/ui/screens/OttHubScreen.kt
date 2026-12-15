@@ -172,7 +172,7 @@ fun OttHubScreen(
                 Brush.verticalGradient(
                     colors = listOf(
                         platform.bgGradientTop,
-                        ObsidianDark,
+                        Color(0xFF0A0C12),
                         Color.Black
                     ),
                     startY = 0f,
