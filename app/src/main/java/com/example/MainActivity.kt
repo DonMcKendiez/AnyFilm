@@ -159,11 +159,10 @@ class MainActivity : AppCompatActivity() {
                 val currentUser by Firebase.auth.authStateFlow()
                     .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
                 val user = currentUser
-                if (user == null) {
-                    AuthScreen(onAuthSuccess = {})
-                } else {
-                    key(user.uid) {
-                        val cloudSyncViewModel: CloudSyncViewModel = viewModel(
+                val sessionKey = user?.uid ?: "guest"
+                key(sessionKey) {
+                    val cloudSyncViewModel: CloudSyncViewModel? = if (user != null) {
+                        viewModel(
                             key = "cloud_${user.uid}",
                             factory = viewModelFactory {
                                 initializer {
@@ -173,27 +172,31 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }
                         )
-                        val movieViewModel: MovieViewModel = viewModel(
-                            key = "movie_${user.uid}",
-                            factory = viewModelFactory {
-                                initializer {
-                                    val app = checkNotNull(this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY])
-                                    val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
-                                    MovieViewModel(app, FirebaseSyncRepository(db), user.uid)
-                                }
-                            }
-                        )
-                        DisposableEffect(movieViewModel) {
-                            activeMovieViewModel = movieViewModel
-                            movieViewModel.handleNotificationIntent(intent)
-                            onDispose {
-                                if (activeMovieViewModel === movieViewModel) {
-                                    activeMovieViewModel = null
-                                }
+                    } else null
+
+                    val movieViewModel: MovieViewModel = viewModel(
+                        key = "movie_$sessionKey",
+                        factory = viewModelFactory {
+                            initializer {
+                                val app = checkNotNull(this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY])
+                                val db = if (user != null) FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id)) else null
+                                val repo = if (db != null) FirebaseSyncRepository(db) else null
+                                MovieViewModel(app, repo, user?.uid)
                             }
                         }
-                        MovieBoxApp(viewModel = movieViewModel, cloudSyncViewModel = cloudSyncViewModel)
+                    )
+
+                    DisposableEffect(movieViewModel) {
+                        activeMovieViewModel = movieViewModel
+                        movieViewModel.handleNotificationIntent(intent)
+                        onDispose {
+                            if (activeMovieViewModel === movieViewModel) {
+                                activeMovieViewModel = null
+                            }
+                        }
                     }
+
+                    MovieBoxApp(viewModel = movieViewModel, cloudSyncViewModel = cloudSyncViewModel)
                 }
             }
         }

@@ -300,16 +300,25 @@ fun SettingsScreen(
                     }
                 }
 
-                val displayTitle = cloudProfile?.displayName?.takeIf { it.isNotBlank() }
-                    ?: firebaseUser?.displayName?.takeIf { it.isNotBlank() }
-                    ?: user?.nickname?.takeIf { it.isNotBlank() }
-                    ?: "DMXplay+ User"
-                val displayEmail = cloudProfile?.email?.takeIf { it.isNotBlank() }
-                    ?: firebaseUser?.email?.takeIf { it.isNotBlank() }
-                    ?: "Google Cloud Account"
-                val cloudErrorText = (cloudProfileState as? CloudUiState.Error)?.message ?: viewModel.cloudSyncError
-
                 val isAnySignedIn = firebaseUser != null || viewModel.isLoggedIn
+
+                val displayTitle = if (isAnySignedIn) {
+                    cloudProfile?.displayName?.takeIf { it.isNotBlank() }
+                        ?: firebaseUser?.displayName?.takeIf { it.isNotBlank() }
+                        ?: user?.nickname?.takeIf { it.isNotBlank() }
+                        ?: "DMXplay+ User"
+                } else {
+                    "Guest User"
+                }
+
+                val displayEmail = if (isAnySignedIn) {
+                    cloudProfile?.email?.takeIf { it.isNotBlank() }
+                        ?: firebaseUser?.email?.takeIf { it.isNotBlank() }
+                        ?: "Google Cloud Account"
+                } else {
+                    "Guest Mode • Saved locally on this device"
+                }
+                val cloudErrorText = (cloudProfileState as? CloudUiState.Error)?.message ?: viewModel.cloudSyncError
 
                 // Section 1: Hero Profile Bar (Tapping opens User Dashboard when signed in, or Sign-In/Sign-Up options)
                 Card(
@@ -394,17 +403,17 @@ fun SettingsScreen(
                                 Spacer(modifier = Modifier.height(5.dp))
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(
-                                        imageVector = if (cloudErrorText != null) Icons.Filled.CloudOff else Icons.Filled.CloudDone,
+                                        imageVector = if (!isAnySignedIn) Icons.Filled.Devices else if (cloudErrorText != null) Icons.Filled.CloudOff else Icons.Filled.CloudDone,
                                         contentDescription = "Cloud Sync Status",
-                                        tint = if (cloudErrorText != null) CoralRed else Color(0xFF4CAF50),
+                                        tint = if (!isAnySignedIn) OneUiCyan else if (cloudErrorText != null) CoralRed else Color(0xFF4CAF50),
                                         modifier = Modifier.size(13.dp)
                                     )
                                     Spacer(modifier = Modifier.width(5.dp))
                                     Text(
-                                        text = if (cloudErrorText != null) "Sync issue" else viewModel.cloudSyncStatus,
+                                        text = if (!isAnySignedIn) "Local Mode" else if (cloudErrorText != null) "Sync issue" else viewModel.cloudSyncStatus,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (cloudErrorText != null) CoralRed else Color(0xFF4CAF50)
+                                        color = if (!isAnySignedIn) OneUiCyan else if (cloudErrorText != null) CoralRed else Color(0xFF4CAF50)
                                     )
                                 }
                             }
