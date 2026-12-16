@@ -4471,6 +4471,18 @@ class MovieViewModel @JvmOverloads constructor(
         }
     }
 
+    fun clearAllWatchHistory() {
+        viewModelScope.launch {
+            repository.clearAllHistory()
+            firebaseSyncRepository?.let { repo ->
+                val currentHistory = historyList.value
+                currentHistory.forEach { item ->
+                    repo.removeHistoryItem(item.id)
+                }
+            }
+        }
+    }
+
     fun deleteHistoryForSubject(subjectId: String, episodesList: List<HistoryEntity>) {
         val cleanSubjectId = subjectId.removePrefix("anifam_").removePrefix("moviebox_").removePrefix("castle_").removePrefix("mxplayer_")
         if (isAniFam) {

@@ -45,6 +45,9 @@ service cloud.firestore {
              data.localIso is string &&
              data.localIso.size() >= 2 &&
              data.localIso.size() <= 10 &&
+             data.isPremium is bool &&
+             data.subscriptionTier is string &&
+             data.subscriptionTier.size() <= 50 &&
              data.createdAt is timestamp &&
              data.createdAt <= request.time &&
              data.updatedAt is timestamp &&
@@ -103,8 +106,8 @@ service cloud.firestore {
 
       allow create: if isOwner(userId) &&
                        isValidId(userId) &&
-                       incoming().keys().hasAll(['userId', 'displayName', 'activeProvider', 'defaultStreamQuality', 'localIso', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'activeProvider', 'defaultStreamQuality', 'localIso', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'activeProvider', 'defaultStreamQuality', 'localIso', 'isPremium', 'subscriptionTier', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'activeProvider', 'defaultStreamQuality', 'localIso', 'isPremium', 'subscriptionTier', 'createdAt', 'updatedAt']) &&
                        isValidUserProfile(incoming(), userId);
 
       allow update: if isOwner(userId) &&
@@ -112,7 +115,7 @@ service cloud.firestore {
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        isValidUserProfile(incoming(), userId) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'activeProvider', 'defaultStreamQuality', 'localIso', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'activeProvider', 'defaultStreamQuality', 'localIso', 'isPremium', 'subscriptionTier', 'updatedAt']);
 
       allow delete: if isOwner(userId) && isValidId(userId);
 

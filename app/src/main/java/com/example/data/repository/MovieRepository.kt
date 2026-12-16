@@ -51,6 +51,10 @@ class MovieRepository(
         dao.deleteHistoryById(id)
     }
 
+    suspend fun clearAllHistory() = withContext(Dispatchers.IO) {
+        dao.clearAllHistory()
+    }
+
     suspend fun deleteHistoryBySubject(subjectId: String) = withContext(Dispatchers.IO) {
         val clean = subjectId.removePrefix("anifam_").removePrefix("moviebox_").removePrefix("castle_").removePrefix("mxplayer_")
         if (isMxPlayer) {

@@ -62,6 +62,7 @@ fun SettingsScreen(
     var showMxGeoWarningDialog by remember { mutableStateOf(false) }
     var showWebPortalDialog by remember { mutableStateOf(false) }
     var isGoogleSigningIn by remember { mutableStateOf(false) }
+    var showClearHistoryDialog by remember { mutableStateOf(false) }
     val authScope = rememberCoroutineScope()
     val context = LocalContext.current
     val credentialManager = remember(context) { CredentialManager.create(context) }
@@ -537,6 +538,84 @@ fun SettingsScreen(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(14.dp))
+
+                val isPremiumUser = cloudProfile?.isPremium == true
+                val currentTierName = cloudProfile?.subscriptionTier?.takeIf { it.isNotBlank() } ?: "Standard Free"
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = ObsidianCard),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, if (isPremiumUser) Color(0xFFFFD700).copy(alpha = 0.5f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (isPremiumUser) Color(0xFFFFD700).copy(alpha = 0.2f) else OneUiBlue.copy(alpha = 0.2f),
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Star,
+                                            contentDescription = "Subscription Tier",
+                                            tint = if (isPremiumUser) Color(0xFFFFD700) else OneUiBlue,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        text = currentTierName,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextPrimary
+                                    )
+                                    Text(
+                                        text = if (isPremiumUser) "Ad-free, lossless audio & 4K HDR enabled" else "Standard streaming • Upgrade for VIP perks",
+                                        fontSize = 11.5.sp,
+                                        color = TextSecondary
+                                    )
+                                }
+                            }
+
+                            Button(
+                                onClick = {
+                                    val newIsPremium = !isPremiumUser
+                                    val newTier = if (newIsPremium) "DMXplay+ Premium" else "Standard Free"
+                                    authScope.launch {
+                                        val repo = cloudSyncViewModel?.repository ?: com.example.data.firebase.FirebaseSyncRepository(context)
+                                        val res = repo.updateSubscriptionTier(newIsPremium, newTier)
+                                        if (res.isSuccess) {
+                                            Toast.makeText(context, "Subscription updated to $newTier", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "Failed to update subscription", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                },
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isPremiumUser) Color(0xFFFFD700) else OneUiBlue,
+                                    contentColor = if (isPremiumUser) Color.Black else Color.White
+                                ),
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Text(
+                                    text = if (isPremiumUser) "Manage" else "Go Premium",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(18.dp))
 
                 // Section Label: MEDIA LIBRARY
@@ -607,12 +686,22 @@ fun SettingsScreen(
                                         )
                                     }
                                 }
-                                Icon(
-                                    imageVector = Icons.Filled.ChevronRight,
-                                    contentDescription = "Navigate",
-                                    tint = TextSecondary,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (groupedHistory.isNotEmpty()) {
+                                        TextButton(
+                                            onClick = { showClearHistoryDialog = true },
+                                            modifier = Modifier.padding(end = 4.dp).defaultMinSize(minWidth = 1.dp, minHeight = 1.dp)
+                                        ) {
+                                            Text("Clear", color = CinematicRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Filled.ChevronRight,
+                                        contentDescription = "Navigate",
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
 
                             // History Posters Carousel
@@ -2009,6 +2098,36 @@ fun SettingsScreen(
                 }
 
 
+                if (showClearHistoryDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showClearHistoryDialog = false },
+                        containerColor = ObsidianCard,
+                        title = {
+                            Text(text = "Clear Watch History", color = TextPrimary, fontWeight = FontWeight.Bold)
+                        },
+                        text = {
+                            Text(text = "Are you sure you want to clear all your watch history and progress? This cannot be undone.", color = TextSecondary, fontSize = 14.sp)
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showClearHistoryDialog = false }) {
+                                Text("Cancel", color = TextSecondary)
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    viewModel.clearAllWatchHistory()
+                                    showClearHistoryDialog = false
+                                    Toast.makeText(context, "Watch history cleared", Toast.LENGTH_SHORT).show()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = CinematicRed)
+                            ) {
+                                Text("Clear", color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(28.dp))
 
                 // Sign Out Button (Google / Firebase + Provider session)
@@ -2354,6 +2473,8 @@ fun WatchTogetherHubDialog(
                             }
                         )
                     }
+
+
 
                     if (showAuthSheet) {
                         Dialog(

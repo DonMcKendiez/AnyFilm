@@ -211,6 +211,30 @@ class FirebaseSyncRepository(
         }
     }
 
+    suspend fun updateSubscriptionTier(
+        isPremium: Boolean,
+        subscriptionTier: String
+    ): Result<Unit> {
+        var docPath = "users/unauthenticated"
+        return try {
+            val uid = sanitizeFirestoreId(requireUserId())
+            val docRef = db.collection("users").document(uid)
+            docPath = docRef.path
+            val updates = mapOf(
+                "isPremium" to isPremium,
+                "subscriptionTier" to subscriptionTier.trim().take(50).ifBlank { "Standard Free" },
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.update(updates).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun upsertWatchlistItem(itemId: String, item: CloudWatchlistItem): Result<Unit> {
         var docPath = "users/unauthenticated/watchlist/$itemId"
         return try {

@@ -3842,24 +3842,13 @@ fun PlayerScreen(viewModel: MovieViewModel) {
 
     DisposableEffect(Unit) {
         val activity = context as? android.app.Activity
-        val orientationPref = com.example.data.preferences.PreferencesManager(context).playbackOrientation
+        activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR
         if (!subject.isTvShow) {
-            activity?.requestedOrientation = if (orientationPref == com.example.data.preferences.PreferencesManager.ORIENTATION_SYSTEM) {
-                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            } else {
-                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            }
             activity?.window?.decorView?.systemUiVisibility = (
                 android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
                 or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                 or android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             )
-        } else {
-            activity?.requestedOrientation = if (orientationPref == com.example.data.preferences.PreferencesManager.ORIENTATION_SYSTEM) {
-                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            } else {
-                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            }
         }
         onDispose {
             exoPlayer.release()
@@ -8225,12 +8214,7 @@ fun OfflinePlayerScreen(
     }
 
     DisposableEffect(Unit) {
-        val orientationPref = com.example.data.preferences.PreferencesManager(context).playbackOrientation
-        offlineActivity?.requestedOrientation = if (orientationPref == com.example.data.preferences.PreferencesManager.ORIENTATION_SYSTEM) {
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        } else {
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }
+        offlineActivity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR
         offlineActivity?.window?.decorView?.systemUiVisibility = (
             android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
             or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION

@@ -21,6 +21,8 @@ data class CloudUserProfile(
     val activeProvider: String = "moviebox",
     val defaultStreamQuality: String = "1080p",
     val localIso: String = "in",
+    val isPremium: Boolean = false,
+    val subscriptionTier: String = "Standard Free",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -33,6 +35,8 @@ data class CloudUserProfile(
             "activeProvider" to sanitizeProvider(activeProvider, allowTmdb = false),
             "defaultStreamQuality" to sanitizeQuality(defaultStreamQuality),
             "localIso" to localIso.take(10).ifBlank { "in" },
+            "isPremium" to isPremium,
+            "subscriptionTier" to subscriptionTier.take(50).ifBlank { "Standard Free" },
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         )

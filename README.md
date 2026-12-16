@@ -1,159 +1,34 @@
-# AnyFilm
+# DMXplay+ Streaming Platform
 
-<p align="center">
-  <img src="assets/logo.png" alt="AnyFilm Logo" width="100" height="100" style="border-radius: 20px;"/>
-</p>
-
-<p align="center">
-  <strong>The Ultimate All-in-One Entertainment Streaming Client for Android</strong>
-</p>
-
-<p align="center">
-  <a href="https://github.com/solo12345689/AnyFilm/releases"><img src="https://img.shields.io/badge/Version-v4.7-red.svg?style=for-the-badge&logo=android" alt="Version 4.7"/></a>
-  <a href="https://github.com/solo12345689/AnyFilm"><img src="https://img.shields.io/badge/Kotlin-2.0-blue.svg?style=for-the-badge&logo=kotlin" alt="Kotlin"/></a>
-  <a href="https://developer.android.com/jetpack/compose"><img src="https://img.shields.io/badge/Jetpack_Compose-Material_3-green.svg?style=for-the-badge&logo=jetpackcompose" alt="Compose"/></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge" alt="License"/></a>
-</p>
+DMXplay+ is a modern, high-performance Android media streaming and downloader platform built with Kotlin, Jetpack Compose, ExoPlayer, and Cloud Firestore. It delivers an immersive, commercial-grade entertainment experience with real-time cloud synchronization, local media playback, sensor-based auto-rotate video players, and Spotify-like subscription tiers.
 
 ---
 
-**AnyFilm** is a next-generation Android entertainment hub built with **Jetpack Compose**, **Material 3**, and **Media3 ExoPlayer**. It unites multiple streaming providers, OTT platforms, live TV, sports broadcasts, and an advanced segmented download engine into a unified, silky-smooth, ad-free mobile experience.
+## Architecture & Core Features
+
+- **Jetpack Compose UI & Material 3**: Crafted with One UI inspired fluid layouts, custom glassmorphism components, dark theme optimization, and responsive design for handhelds, foldables, and tablets.
+- **Sensor Auto-Rotate Video Players**: Fullscreen and inline players feature default sensor-based auto-rotation, adapting instantly to device angle changes.
+- **Universal Media Engine**: Powered by ExoPlayer supporting adaptive streaming, multi-audio tracks, subtitle caching, and system-wide local device video/audio playback.
+- **Per-User Private Data & Cloud Sync**: Secure Firestore synchronization backed by Google Sign-In via Jetpack Credential Manager, ensuring zero-trust data isolation per user account.
+- **Spotify-Like Subscription Tiers**: Built-in support for Standard Free and DMXplay+ Premium subscriber tiers with exclusive streaming privileges and priority performance.
 
 ---
 
-## 📱 Screenshots
+## Technology Stack
 
-<p align="center">
-  <img src="assets/screenshots/home-screen.png" alt="Home Screen" width="28%" />
-  <img src="assets/screenshots/search-screen.png" alt="Search Screen" width="28%" />
-  <img src="assets/screenshots/livetv-screen.png" alt="Live TV Screen" width="28%" />
-</p>
-<p align="center">
-  <img src="assets/screenshots/player-screen.png" alt="Video Player Screen" width="80%" />
-</p>
+- **Language**: Kotlin 100%
+- **UI Framework**: Jetpack Compose & Material Design 3
+- **Media Playback**: Media3 ExoPlayer & MediaSession
+- **Local Persistence**: Room Database & DataStore Preferences
+- **Cloud Backend**: Firebase Firestore & Firebase Authentication
+- **Network & Parsing**: Retrofit, OkHttp, Moshi, and Kotlinx Serialization
 
 ---
 
-## 🌟 Key Features
+## Getting Started
 
-### 🎬 Multi-Source Provider Ecosystem
-* **Multi-Provider Switching**: Effortlessly toggle between **MovieBox**, **Castle**, and **AniFam** directly from settings with zero configuration.
-* **Regional & Localization Controls**: Full regional support (Indonesia, United States, United Kingdom, India, and more) to access region-tailored catalogues.
-* **Local Micro-Engine**: Built-in on-device proxy server that handles dynamic token handshakes, feed routing, and encrypted streaming endpoints seamlessly.
+1. Open the project in Android Studio (Jellyfish or newer).
+2. Configure your Firebase project and Google Sign-In credentials.
+3. Build and run the app on an Android device or emulator (minSdk 24, targetSdk 34).
 
-### 📺 OTT Hub & Category Discovery
-* **Unified OTT Explorer**: Browse trending and popular titles curated across **Netflix, Prime Video, Disney+, Apple TV+, HBO Max, Crunchyroll, and MX Player**.
-* **Personalized Category Management**: Fully customize, reorder, or toggle genre and category rows on your Home screen.
-* **Rich Search & Filmography**: Instant search with trending keywords, category filters, actor filmographies, and multi-provider results.
-
-### 📡 Live TV & Live Sports
-* **Live TV Channels**: High-availability HLS/DASH streaming across categories: *Sports, Movies, Entertainment, News, Kids, Music, and Documentaries*.
-* **Live Sports Hub**: Up-to-the-minute sports match listings, event schedules, and direct low-latency live streams for football, cricket, basketball, and more.
-
-### ⚡ Advanced Media3 Video Player
-* **Intuitive Touch Gestures**: Swipe vertical left/right for smooth brightness and volume control; horizontal swipe for high-precision time seeking.
-* **Resolution & Stream Control**: Switch between multiple stream qualities (360p, 480p, 720p, 1080p, and 4K UHD).
-* **Multi-Audio & Dubs**: Seamless switching between native audio tracks and localized dubs (Hindi, English, etc.).
-* **Canvas-Rendered Subtitles**: Native anti-aliased canvas subtitles with crisp typography and sync offset adjustment.
-* **Cast & PiP**: Full Picture-in-Picture (PiP) multitasking and Google Cast / DLNA background streaming support.
-
-### 📥 High-Speed Segmented Download Engine
-* **Parallel Downloads**: Concurrently download multiple episodes and movies (customizable 1–10 simultaneous downloads).
-* **Segmented Connections**: Multi-thread chunked connection accelerator (1–32 connections) for maximum bandwidth saturation.
-* **Offline Library**: Integrated in-app downloads library with background progress notifications, pause/resume, and instant offline playback.
-
-### 🎨 Design & Personalization
-* **Dark Cinematic Theme**: Deep OLED-optimized dark theme with accent customizations (Cinematic Red, Obsidian, Amber, Neon Emerald).
-* **Watchlist & Millisecond History**: Automatically saves playback down to the exact millisecond using Room Database for uninterrupted resumption.
-
----
-
-## 🛠️ Technology Stack
-
-| Layer | Technologies |
-|---|---|
-| **UI & Architecture** | 100% Kotlin, Jetpack Compose, Material 3, MVVM + Coroutines & Flow |
-| **Media & Playback** | AndroidX Media3 ExoPlayer, Canvas Subtitle Engine, Picture-in-Picture |
-| **Networking & HTTP** | Retrofit 2, OkHttp 4, Local In-App HTTP Proxy Server (`LocalMovieBoxServer`) |
-| **Local Persistence** | AndroidX Room Database, AndroidX Preferences DataStore |
-| **Image Loading** | Coil Compose |
-| **Security & Optimization** | R8 Minification, Resource Shrinking, Runtime Integrity Checks |
-
----
-
-## 🚀 Setup & Installation
-
-1. Download the latest release APK from the [Releases](https://github.com/solo12345689/AnyFilm/releases) page.
-2. Enable *"Install from unknown sources"* in your Android device settings if prompted.
-3. Open the app and enjoy!
-
----
-
-## 🔨 Build from Source (Generate APK)
-
-### Prerequisites
-* **JDK 11+** (or Android Studio's bundled JBR)
-* **Android SDK** (API 36)
-
-### 1. Clone the Repository
-```bash
-git clone https://github.com/solo12345689/AnyFilm-source.git
-cd AnyFilm-source
-```
-
-### 2. Generate Debug APK
-* **Windows (PowerShell / CMD):**
-  ```powershell
-  .\gradlew.bat assembleDebug
-  ```
-* **macOS / Linux:**
-  ```bash
-  ./gradlew assembleDebug
-  ```
-The generated APK will be at:
-`app/build/outputs/apk/debug/app-debug.apk`
-
-### 3. Generate Release APK
-1. Create a `key.properties` file in the root directory with your keystore details:
-   ```properties
-   storeFile=release-key.jks
-   storePassword=YOUR_STORE_PASSWORD
-   keyAlias=YOUR_KEY_ALIAS
-   keyPassword=YOUR_KEY_PASSWORD
-   ```
-2. Run the release build:
-   * **Windows:**
-     ```powershell
-     .\gradlew.bat assembleRelease
-     ```
-   * **macOS / Linux:**
-     ```bash
-     ./gradlew assembleRelease
-     ```
-The signed release APK will be at:
-`app/build/outputs/apk/release/app-release.apk`
-
----
-
-## 📊 Star History
-
-<a href="https://www.star-history.com/?repos=solo12345689%2FAnyFilm&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=solo12345689/AnyFilm&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=solo12345689/AnyFilm&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=solo12345689/AnyFilm&type=date&legend=top-left" />
- </picture>
-</a>
-
----
-
-## 📄 License
-
-This project is licensed under the [MIT License](LICENSE).  
-You are free to use, fork, and modify this project, provided that proper credit and copyright notice to the original creator (**solo12345689**) are included in all copies or substantial portions of the software.
-
----
-
-<p align="center">
-  Made with ❤️ by <a href="https://github.com/solo12345689">solo12345689</a>
-</p>
+© DMXplay+ Entertainment. All rights reserved.

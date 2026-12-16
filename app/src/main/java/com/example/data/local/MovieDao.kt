@@ -47,6 +47,9 @@ interface MovieDao {
     @Query("DELETE FROM watch_history WHERE id = :id")
     suspend fun deleteHistoryById(id: String)
 
+    @Query("DELETE FROM watch_history")
+    suspend fun clearAllHistory()
+
     @Query("DELETE FROM watch_history WHERE subjectId = :subjectId OR subjectId = :altSubjectId OR subjectId = :cleanSubjectId")
     suspend fun deleteHistoryBySubject(subjectId: String, altSubjectId: String, cleanSubjectId: String)
 
